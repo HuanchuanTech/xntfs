@@ -1,6 +1,6 @@
 # xntfs - macOS 上的开源 NTFS 读写工具
 
-> 使用 Apple FSKit 和 ntfs-3g 在 Mac 上读写 Windows 格式磁盘，无需 macFUSE，也无需内核扩展。
+> 在访达里往 Windows 的 NTFS 硬盘拷文件，不用先打开 xntfs。首次在「系统设置」里启用扩展后，macOS 可以在插盘时自动挂载支持的硬盘。
 
 <a href="https://apps.apple.com/cn/app/xntfs/id6782636021"><img src="https://tools.applemediaservices.com/api/badges/download-on-the-app-store/black/zh-cn?size=250x83" alt="在 App Store 下载 xntfs" height="44"></a>
 
@@ -8,33 +8,28 @@
 
 ## xntfs 是什么？
 
-xntfs 是一个简单的 macOS 工具，面向需要在 Mac 上使用 Windows 格式 NTFS 磁盘的用户。它帮助你读写支持的 NTFS 卷，包括外置硬盘、SSD、U 盘、Boot Camp 卷和 NTFS 磁盘映像。
+Mac 通常能读取 Windows 的 NTFS 硬盘，却不能往里面存文件。用 xntfs，你可以在访达里把整组照片拖进 U 盘，也可以用熟悉的 App 打开移动硬盘里的文档，改完直接存回原处。
 
-当 macOS 将 NTFS 磁盘以只读方式显示时，xntfs 通过 Apple 的 FSKit 用户态文件系统扩展和开源 ntfs-3g 引擎提供支持。启用扩展后，支持的 NTFS 设备可以由 macOS 挂载到 `/Volumes`，然后像其他磁盘一样在 Finder 中使用。
+FSKit 是 macOS 自带的功能，让系统可以直接调用 xntfs 的扩展来读写硬盘。你不用把 xntfs 加进登录项，也不用让主程序常驻后台。
 
 ## xntfs 有什么优势？
 
-- **使用 FSKit，而不是 macFUSE**：xntfs 使用 Apple 的现代 FSKit 文件系统扩展模型，不安装内核扩展，也不依赖 macFUSE。
-- **读写 NTFS**：扩展底层使用 ntfs-3g 处理 NTFS 文件系统。
-- **支持自动挂载**：启用扩展后，macOS 和 Disk Arbitration 可以识别并挂载支持的 NTFS 设备。
-- **界面简单**：查看磁盘、磁盘映像、实际使用的驱动、只读状态、挂载位置，并执行推出和在 Finder 中显示等操作。
-- **诊断信息清楚**：检查扩展是否安装、是否启用、注册路径、重复注册和常见配置问题。
-- **支持 Intel 和 Apple 芯片**：项目同时构建 `x86_64` 和 `arm64` 版本。
-- **开源**：源代码、构建脚本、测试、隐私政策和兼容性说明都在本仓库中。
+- **安装包小。** Mac App Store 标注的 1.1.3 版本大小为 1.1 MB。扩展自带 ntfs-3g 读写组件，无需另装 macFUSE 或内核扩展。[App Store 页面](https://apps.apple.com/cn/app/xntfs/id6782636021)
+- **需要时再打开控制面板。** 硬盘显示只读时，可以打开 xntfs 查看当前驱动、挂载状态和扩展设置。
+- **支持 Intel 和 Apple 芯片。** 项目同时构建 `x86_64` 和 `arm64` 版本。
+- **开源。** 源代码、构建脚本、测试、隐私政策和兼容性说明都在本仓库中。
 
 ## 适合哪些用户？
 
-xntfs 适合经常与 Windows 电脑交换文件、使用 NTFS 格式 U 盘或外置硬盘、运行 Boot Camp，或需要在 macOS 上查看 NTFS 磁盘映像的 Mac 用户。
-
-如果你正在搜索“**Mac 读写 NTFS**”“**macOS NTFS 工具**”“**开源 NTFS 工具**”“**FSKit NTFS**”或“**macOS 上的 ntfs-3g**”，这个项目就是为这类需求设计的。
+xntfs 适合经常用 NTFS 移动硬盘、SSD 或 U 盘在 Mac 和 Windows 之间传文件的人，也支持 Boot Camp 卷和 NTFS 磁盘映像。
 
 ## 基本使用流程
 
 1. 安装 xntfs，并在 macOS「系统设置」的「文件系统扩展」中开启 `ntfs3g`。
-2. 插入 NTFS 磁盘，或选择一个 NTFS 磁盘映像。
-3. 确认卷使用的是 `xntfs`，然后在 Finder 中打开并操作文件。
+2. 插入 NTFS 硬盘。macOS 选用 xntfs 扩展时会自动挂载，主程序可以关着。
+3. 在访达里打开硬盘，拷入文件，用完照常推出。
 
-应用会显示实际使用的文件系统类型。如果 macOS 已经使用内置 NTFS 驱动挂载了磁盘，xntfs 会说明“开启扩展”不会改变已经存在的挂载，并根据系统版本提示下一步操作。
+如果硬盘在启用扩展之前就已经以只读方式挂载，原来的挂载方式会继续生效。此时可以打开 xntfs，查看当前驱动和适用于这版 macOS 的操作提示。磁盘映像的使用方式见下表。
 
 ## macOS 支持情况
 
@@ -48,7 +43,7 @@ xntfs 适合经常与 Windows 电脑交换文件、使用 NTFS 格式 U 盘或�
 
 ## 支持范围和限制
 
-- FSKit 扩展需要由用户签名、安装并启用，macOS 才能使用它。
+- App Store 版本已包含签名的文件系统扩展，首次使用时在「系统设置」里启用即可。从源码构建则需要签名。
 - 以只读方式附加的物理介质或磁盘映像仍然只能只读；更换文件系统驱动不能让只读介质变成可写。
 - macOS 27 的应用内镜像挂载目前面向原始单卷 NTFS 映像；有分区表或压缩的映像应先使用「磁盘工具」打开。
 - xntfs 提供只读的挂载前预检，不是完整的磁盘修复或数据恢复工具。

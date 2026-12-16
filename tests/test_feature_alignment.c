@@ -12,6 +12,7 @@
 #include <ntfs-3g/dir.h>
 #include <ntfs-3g/unistr.h>
 #include <ntfs-3g/security.h>
+#include <ntfs-3g/ea.h>
 #include "ntfs_fskit.h"
 
 typedef struct { int fd, writes, syncs, fail_reads, fail_write_at, faulted; int64_t size; } device;
@@ -142,6 +143,83 @@ static void check_retention_lifetime(ntfs_fskit_volume *v, device *d) {
           "same-prefix user lookup preserves case-insensitive matching");
     require(nfsk_remove(v, NFSK_ROOT_INO, fake) == 0, "remove same-prefix fixture");
 }
+/* Independent Linux-style EA records. All four names are six bytes long.
+ * Include non-zero padding and an unrelated entry to catch list rewrites. */
+static void ea_record(u8 *p, const char *key, u32 value) {
+    const u8 header[] = {20, 0, 0, 0, 0, 6, 4, 0};
+    memcpy(p, header, 8);
+    memcpy(p + 8, key, 7);
+    le32 encoded = cpu_to_le32(value);
+    memcpy(p + 15, &encoded, 4);
+    p[19] = 0;
+}
+/* Seed with libntfs before mounting through the bridge. After unmounting,
+ * compare both attributes byte-for-byte with a separate read-only observer. */
+static void native_ea(ntfs_volume *volume, ntfs_inode *root, const char *name, int type,
+                      const u8 *bytes, int size, int packed, int required) {
+    EA_INFORMATION info = { cpu_to_le16(packed), cpu_to_le16(required), cpu_to_le32(size) };
+    if (root) {
+        ntfschar *wide = NULL;
+        int len = ntfs_mbstoucs(name, &wide);
+        ntfs_inode *ni = ntfs_create(root, const_cpu_to_le32(0), wide, len, type);
+        free(wide);
+        require(ni && !ntfs_attr_add(ni, AT_EA_INFORMATION, AT_UNNAMED, 0, (u8 *)&info, sizeof info) &&
+                !ntfs_attr_add(ni, AT_EA, AT_UNNAMED, 0, bytes, size) &&
+                !ntfs_inode_close_in_dir(ni, root), name);
+        return;
+    }
+    ntfs_inode *ni = ntfs_pathname_to_inode(volume, NULL, name);
+    require(ni != NULL, name);
+    if (size) {
+        u8 actual[8192 + 20];
+        EA_INFORMATION read_info;
+        ntfs_attr *attr = ntfs_attr_open(ni, AT_EA_INFORMATION, AT_UNNAMED, 0);
+        CHECK(attr && ntfs_attr_pread(attr, 0, sizeof read_info, &read_info) == sizeof read_info &&
+              !memcmp(&info, &read_info, sizeof info) &&
+              ntfs_get_ntfs_ea(ni, (char *)actual, sizeof actual) == size &&
+              !memcmp(bytes, actual, size), name);
+        if (attr) ntfs_attr_close(attr);
+    } else {
+        CHECK(!ntfs_attr_exist(ni, AT_EA, AT_UNNAMED, 0) &&
+              !ntfs_attr_exist(ni, AT_EA_INFORMATION, AT_UNNAMED, 0), name);
+    }
+    require(!ntfs_inode_close(ni), "close mode observer");
+}
+
+static void native_modes(ntfs_volume *volume, ntfs_inode *root) {
+    u8 bytes[8192 + 20];
+    ea_record(bytes, "$LXUID", 1000);
+    ea_record(bytes + 20, "$LXGID", 100);
+    ea_record(bytes + 40, "VENDOR", 0x11223344);
+    bytes[59] = 0xa5;
+    ea_record(bytes + 60, "$LXMOD", S_IFREG | (root ? 06751 : 0600));
+    native_ea(volume, root, "LinuxFile", S_IFREG, bytes, 80, 60, 0);
+    ea_record(bytes + 60, "$LXMOD", S_IFDIR | (root ? 0750 : 0701));
+    native_ea(volume, root, "LinuxFolder", S_IFDIR, bytes, 80, 60, 0);
+    ea_record(bytes + 60, "$LXMOD", S_IFDIR | 0777);
+    native_ea(volume, root, "ForeignMode", S_IFREG, bytes, 80, 60, 0);
+    ea_record(bytes + 60, "$LXMOD", S_IFREG | 0777);
+    ea_record(bytes + 80, "$LXMOD", S_IFREG | 0700);
+    native_ea(volume, root, "DuplicateMode", S_IFREG, bytes, 100, 75, 0);
+    bytes[80] = 4; /* Invalid record after an otherwise valid mode. */
+    native_ea(volume, root, "MalformedEA", S_IFREG, bytes, 100, 75, 0);
+    ea_record(bytes + 60, "$LXMOD", S_IFREG | 0755);
+    if (root) bytes[40] = 0; /* alternate final-entry convention */
+    native_ea(volume, root, "OtherEA", S_IFREG, bytes, root ? 60 : 80, root ? 45 : 60, 0);
+
+    memset(bytes, 0x5a, 8192);
+    const u8 vendor[] = {0, 32, 0, 0, NEED_EA, 6, 0xf0, 0x1f, 'V','E','N','D','O','R',0};
+    memcpy(bytes, vendor, sizeof vendor);
+    ea_record(bytes + 8192, "$LXMOD", S_IFREG | 0640);
+    native_ea(volume, root, "LargeEA", S_IFREG, bytes, root ? 8192 : 8212, root ? 8187 : 8202, 1);
+    if (!root) {
+        native_ea(volume, NULL, "DefaultFile", S_IFREG, NULL, 0, 0, 0);
+        native_ea(volume, NULL, "DefaultFolder", S_IFDIR, NULL, 0, 0, 0);
+        ea_record(bytes, "$LXMOD", S_IFREG | 0010);
+        native_ea(volume, NULL, "Metadata", S_IFREG, bytes, 20, 15, 0);
+    }
+}
+
 static void prepare_native(const char *path) {
     ntfs_volume *volume = ntfs_mount(path, NTFS_MNT_NONE);
     require(volume != NULL && ntfs_volume_get_free_space(volume) == 0, "native fixture mount");
@@ -167,12 +245,13 @@ static void prepare_native(const char *path) {
         file = ntfs_create(root, const_cpu_to_le32(0), name, length, directory ? S_IFDIR : S_IFREG);
         free(name); name = NULL;
         require(file != NULL, "flag preservation fixture");
-        u32 flags = le32_to_cpu(file->flags | FILE_ATTR_READONLY | FILE_ATTR_ARCHIVE |
+        u32 flags = le32_to_cpu(file->flags | FILE_ATTR_HIDDEN | FILE_ATTR_READONLY | FILE_ATTR_ARCHIVE |
                                FILE_ATTR_NOT_CONTENT_INDEXED | FILE_ATTR_OFFLINE);
         if (directory) flags |= le32_to_cpu(FILE_ATTR_COMPRESSED);
         require(ntfs_set_ntfs_attrib(file, (const char *)&flags, sizeof flags, 0) == 0 &&
                 ntfs_inode_close_in_dir(file, root) == 0, "native fixture flags");
     }
+    native_modes(volume, root);
     require(ntfs_inode_close(root) == 0 && ntfs_umount(volume, FALSE) == 0, "close native fixtures");
 }
 static uint32_t read_native_flags(const char *path, const char *name) {
@@ -447,53 +526,125 @@ int main(int argc, char **argv) {
     uint64_t meta = create(v, NFSK_ROOT_INO, "Metadata", NFSK_TYPE_FILE);
     nfsk_metadata_t metadata = { .valid = NFSK_SET_BTIME | NFSK_SET_MTIME | NFSK_SET_ATIME | NFSK_SET_FLAGS,
         .btime_sec = 946684800, .btime_nsec = 123456700, .mtime_sec = 946684801,
-        .atime_sec = 946684802, .flags = UF_HIDDEN };
+        .atime_sec = 946684802, .flags = UF_IMMUTABLE };
     CHECK(nfsk_set_metadata(v, meta, &metadata) == 0 && nfsk_getattr(v, meta, &a) == 0 &&
           a.btime_sec == 946684800 && a.btime_nsec == 123456700 && a.mtime_sec == 946684801 &&
-          a.atime_sec == 946684802 && a.flags == UF_HIDDEN, "native creation/access/modify times and hidden flag round-trip");
+          a.atime_sec == 946684802 && a.flags == UF_IMMUTABLE && a.mode == 0666,
+          "locking a regular file preserves synthesized permissions and explicit timestamps");
     metadata.btime_nsec = 1000000000;
     CHECK(nfsk_set_metadata(v, meta, &metadata) == -EINVAL, "invalid nanoseconds are rejected");
     metadata.btime_nsec = 0; metadata.btime_sec = INT64_MAX;
     CHECK(nfsk_set_metadata(v, meta, &metadata) == -EINVAL, "NTFS timestamp overflow is rejected");
-    metadata.btime_sec = 946684800; metadata.flags = UF_IMMUTABLE;
-    CHECK(nfsk_set_metadata(v, meta, &metadata) == -ENOTSUP && nfsk_getattr(v, meta, &a) == 0 && a.flags == UF_HIDDEN,
+    metadata.btime_sec = 946684800; metadata.flags = UF_HIDDEN;
+    CHECK(nfsk_set_metadata(v, meta, &metadata) == -ENOTSUP && nfsk_getattr(v, meta, &a) == 0 && a.flags == UF_IMMUTABLE,
           "unsupported BSD flags fail without changing existing metadata");
+    metadata.valid = NFSK_SET_FLAGS; metadata.flags = 0;
+    CHECK(nfsk_set_metadata(v, meta, &metadata) == 0 && nfsk_getattr(v, meta, &a) == 0 && a.flags == 0 &&
+          a.mode == 0666, "unlocking keeps the default mode");
     CHECK(nfsk_write(v, meta, 0, "x", 1, &error) == 1 && nfsk_getattr(v, meta, &a) == 0 && a.btime_sec == 946684800,
           "ordinary writes do not replace creation time with ctime");
-    metadata.valid = NFSK_SET_FLAGS; metadata.flags = 0;
-    CHECK(nfsk_set_metadata(v, meta, &metadata) == 0 && nfsk_getattr(v, meta, &a) == 0 && a.flags == 0, "hidden flag can be cleared");
 
-    uint64_t hidden_dir = create(v, NFSK_ROOT_INO, "HiddenDirectory", NFSK_TYPE_DIR);
-    metadata.flags = UF_HIDDEN;
-    CHECK(nfsk_set_metadata(v, hidden_dir, &metadata) == 0 && nfsk_getattr(v, hidden_dir, &a) == 0 &&
-          a.type == NFSK_TYPE_DIR && a.flags == UF_HIDDEN, "ordinary directories can still be hidden");
+    nfsk_metadata_t mode = { .valid = NFSK_SET_MODE, .mode = 0600 };
+    uint64_t default_file = create(v, NFSK_ROOT_INO, "DefaultFile", NFSK_TYPE_FILE);
+    uint64_t default_dir = create(v, NFSK_ROOT_INO, "DefaultFolder", NFSK_TYPE_DIR);
+    CHECK(!nfsk_set_metadata(v, default_file, &mode) && !nfsk_getattr(v, default_file, &a) &&
+          !a.has_mode_ea && a.mode == 0666, "non-executable file stays at its default without an EA");
+    mode.mode = 0755;
+    CHECK(!nfsk_set_metadata(v, default_dir, &mode) && !nfsk_getattr(v, default_dir, &a) &&
+          !a.has_mode_ea && a.mode == 0777, "directory search bits never create an EA");
+    uint64_t other = lookup(v, NFSK_ROOT_INO, "OtherEA");
+    CHECK(!nfsk_getattr(v, other, &a) && !a.has_mode_ea && a.mode == 0666 &&
+          !nfsk_set_metadata(v, other, &mode) && !nfsk_getattr(v, other, &a) &&
+          a.has_mode_ea && a.mode == 0755, "append $LXMOD alongside unrelated EAs");
+    uint64_t linux_file = lookup(v, NFSK_ROOT_INO, "LinuxFile");
+    uint64_t linux_dir = lookup(v, NFSK_ROOT_INO, "LinuxFolder");
+    uint64_t large = lookup(v, NFSK_ROOT_INO, "LargeEA");
+    CHECK(!nfsk_set_metadata(v, large, &mode) && !nfsk_getattr(v, large, &a) &&
+          a.has_mode_ea && a.mode == 0755, "append mode after a nonresident vendor EA");
+    mode.mode = 0640;
+    CHECK(!nfsk_set_metadata(v, large, &mode) && !nfsk_getattr(v, large, &a) &&
+          a.has_mode_ea && a.mode == 0640, "update the mode within a nonresident EA list");
+    mode.mode = 0600;
+    CHECK(!nfsk_getattr(v, linux_file, &a) && a.has_mode_ea && a.mode == 0751 &&
+          !nfsk_set_metadata(v, linux_file, &mode) && !nfsk_getattr(v, linux_file, &a) &&
+          a.has_mode_ea && a.mode == 0600, "Linux file ignores privileged bits and retains a non-executable mode");
+    mode.mode = 0701;
+    CHECK(!nfsk_getattr(v, linux_dir, &a) && a.has_mode_ea && a.mode == 0750 &&
+          !nfsk_set_metadata(v, linux_dir, &mode) && !nfsk_getattr(v, linux_dir, &a) &&
+          a.mode == 0701, "an existing directory mode is writable");
+    uint64_t foreign = lookup(v, NFSK_ROOT_INO, "ForeignMode");
+    uint64_t duplicate = lookup(v, NFSK_ROOT_INO, "DuplicateMode");
+    uint64_t malformed = lookup(v, NFSK_ROOT_INO, "MalformedEA");
+    CHECK(!nfsk_getattr(v, malformed, &a) && a.mode == 0666 && !a.has_mode_ea &&
+          nfsk_set_metadata(v, malformed, &mode) == -EEXIST, "malformed tail invalidates the entire mode record");
+    CHECK(foreign && nfsk_getattr(v, foreign, &a) == 0 && a.mode == 0666 && !a.has_mode_ea &&
+          nfsk_set_metadata(v, foreign, &mode) == -EEXIST && !nfsk_getattr(v, duplicate, &a) &&
+          a.mode == 0666 && nfsk_set_metadata(v, duplicate, &mode) == -EEXIST,
+          "duplicate and mismatched native modes cannot grant execution or be overwritten");
+    CHECK(nfsk_write(v, foreign, 0, "keep", 4, &error) == 4 &&
+          nfsk_truncate_for_setattr(v, foreign, 0, &mode) == -EEXIST && has_payload(v, foreign, "keep"),
+          "conflicting mode rejects combined mode and size before truncating the file");
+    mode.mode = 0100;
+    CHECK(nfsk_set_metadata(v, meta, &mode) == 0 && nfsk_getattr(v, meta, &a) == 0 &&
+          a.mode == 0100 && a.has_mode_ea && a.flags == 0 && has_payload(v, meta, "x"),
+          "first execute bit creates only the requested permissions");
+    CHECK(nfsk_listxattr(v, meta, NULL, 0) == 0 &&
+          nfsk_getxattr(v, meta, "$LXMOD", NULL, 0) == -EPERM &&
+          nfsk_setxattr(v, meta, "$LXMOD", NULL, 0, NFSK_XATTR_DELETE) == -EPERM,
+          "native permissions stay separate from public stream attributes");
+    mode.mode = 0400;
+    CHECK(nfsk_set_metadata(v, meta, &mode) == 0 && nfsk_getattr(v, meta, &a) == 0 &&
+          a.mode == 0400 && a.has_mode_ea && !a.flags, "clearing execute preserves the new read/write bits");
+    mode.mode = 0010;
+    CHECK(nfsk_set_metadata(v, meta, &mode) == 0 &&
+          nfsk_link(v, meta, NFSK_ROOT_INO, "Alias", &error) == 0 &&
+          nfsk_rename(v, NFSK_ROOT_INO, "Alias", NFSK_ROOT_INO, "RenamedAlias") == 0 &&
+          nfsk_getattr(v, lookup(v, NFSK_ROOT_INO, "RenamedAlias"), &a) == 0 && a.mode == 0010,
+          "native mode follows hard links and renames");
+    metadata.flags = UF_IMMUTABLE;
+    CHECK(nfsk_set_metadata(v, meta, &metadata) == 0 && nfsk_getattr(v, meta, &a) == 0 &&
+          a.flags == UF_IMMUTABLE && a.mode == 0010, "locking an executable keeps its mode");
+    CHECK(nfsk_check_write_access(v, meta) == -EPERM &&
+          nfsk_write(v, meta, 0, "y", 1, &error) == -1 && error == EPERM &&
+          nfsk_truncate(v, meta, 0) == -EPERM && nfsk_preallocate(v, meta, 0, 512, false) == -EPERM &&
+          nfsk_setxattr(v, meta, "test", "x", 1, NFSK_XATTR_SET) == -EPERM && has_payload(v, meta, "x"),
+          "uchg blocks writable opens and data, allocation and xattr changes");
+    CHECK(nfsk_remove(v, NFSK_ROOT_INO, "RenamedAlias") == -EPERM &&
+          nfsk_rename(v, NFSK_ROOT_INO, "Metadata", NFSK_ROOT_INO, "Moved") == -EPERM &&
+          nfsk_rename(v, NFSK_ROOT_INO, "ForeignMode", NFSK_ROOT_INO, "Metadata") == -EPERM &&
+          lookup(v, NFSK_ROOT_INO, "Metadata") == meta && lookup(v, NFSK_ROOT_INO, "ForeignMode") == foreign,
+          "uchg blocks removal, moving and overwriting before namespace mutation");
     metadata.flags = 0;
-    CHECK(nfsk_set_metadata(v, hidden_dir, &metadata) == 0 && nfsk_getattr(v, hidden_dir, &a) == 0 && a.flags == 0,
-          "ordinary directory hidden flags can still be cleared");
+    CHECK(nfsk_set_metadata(v, meta, &metadata) == 0 && nfsk_getattr(v, meta, &a) == 0 &&
+          a.mode == 0010 && !a.flags && nfsk_check_write_access(v, meta) == 0,
+          "unlock restores write access without changing permissions");
     require(nfsk_sync(v) == 0, "sync before flag observer");
     for (int directory = 0; directory < 2; directory++) {
         const char *name = directory ? "PreservedFlagsDirectory" : "PreservedFlagsFile";
         uint64_t preserved = lookup(v, NFSK_ROOT_INO, name);
         uint32_t before = read_native_flags(argv[1], name);
-        metadata.flags = UF_HIDDEN;
-        CHECK(nfsk_set_metadata(v, preserved, &metadata) == 0 && nfsk_sync(v) == 0 &&
-              read_native_flags(argv[1], name) == (before | le32_to_cpu(FILE_ATTR_HIDDEN)),
-              "setting hidden preserves every other native file/directory flag");
+        CHECK((before & le32_to_cpu(FILE_ATTR_HIDDEN)) && nfsk_getattr(v, preserved, &a) == 0 &&
+              a.flags == (directory ? 0 : UF_IMMUTABLE) && a.mode == (directory ? 0777 : 0666),
+              "Windows HIDDEN stays invisible to macOS flags and only files inherit a lock");
         metadata.flags = 0;
         CHECK(nfsk_set_metadata(v, preserved, &metadata) == 0 && nfsk_sync(v) == 0 &&
-              read_native_flags(argv[1], name) == before,
-              "clearing hidden preserves readonly/offline/archive/index/compression flags on disk");
+              read_native_flags(argv[1], name) == (directory ? before : before & ~le32_to_cpu(FILE_ATTR_READONLY)),
+              "unlock changes only the native file READONLY bit and preserves all folder attributes");
+        metadata.flags = UF_IMMUTABLE;
+        CHECK(nfsk_set_metadata(v, preserved, &metadata) == (directory ? -ENOTSUP : 0) &&
+              nfsk_sync(v) == 0 && read_native_flags(argv[1], name) == before,
+              "locking restores native READONLY without changing hidden/offline/archive/index/compression bits");
     }
 
     char target[4096];
     uint64_t interix = lookup(v, NFSK_ROOT_INO, "InterixLink");
     CHECK(interix && nfsk_getattr(v, interix, &a) == 0 && a.type == NFSK_TYPE_SYMLINK &&
           nfsk_readlink(v, interix, target, sizeof target) == 0 && !strcmp(target, "Metadata"), "existing Interix symlinks have consistent type and target");
-    nfsk_metadata_t interix_flags = { .valid = NFSK_SET_FLAGS, .flags = a.flags ^ UF_HIDDEN };
+    nfsk_metadata_t interix_flags = { .valid = NFSK_SET_MODE, .mode = 0755 };
     CHECK(nfsk_set_metadata(v, interix, &interix_flags) == -ENOTSUP &&
           nfsk_getattr(v, interix, &a) == 0 && a.type == NFSK_TYPE_SYMLINK &&
           nfsk_readlink(v, interix, target, sizeof target) == 0 && !strcmp(target, "Metadata"),
-          "root flag handling preserves Interix special-file protection");
+          "regular-file modes do not affect Interix symlinks");
     uint64_t relative = nfsk_symlink(v, NFSK_ROOT_INO, "RelativeLink", "Metadata", &error);
     uint64_t absolute = nfsk_symlink(v, NFSK_ROOT_INO, "AbsoluteLink", "/some/absolute/path", &error);
     CHECK(relative && nfsk_getattr(v, relative, &a) == 0 && a.type == NFSK_TYPE_SYMLINK &&
@@ -556,6 +707,10 @@ int main(int argc, char **argv) {
     CHECK(nfsk_set_metadata(v, 3, &metadata) == -EPERM && nfsk_preallocate(v, 3, 0, 1, false) == -EPERM &&
           nfsk_seek_region(v, 3, 0, true, &offset) == -EPERM && nfsk_open_item(v, 3) == -EPERM, "new bridge operations protect reserved metadata");
     nfsk_umount(v);
+    ntfs_volume *observer = ntfs_mount(argv[1], NTFS_MNT_RDONLY | NTFS_MNT_FORENSIC);
+    require(observer != NULL, "open mode observer");
+    native_modes(observer, NULL);
+    require(!ntfs_umount(observer, FALSE), "close mode observer");
     v = nfsk_mount(&d, true, &error);
     require(v != NULL, "read-only remount");
     CHECK(nfsk_getattr(v, NFSK_ROOT_INO, &a) == 0 && a.flags == 0, "root stays visible after read-only remount");
@@ -563,7 +718,11 @@ int main(int argc, char **argv) {
     CHECK(nfsk_set_metadata(v, NFSK_ROOT_INO, &root_metadata) == -EROFS,
           "root flag requests still respect read-only mode");
     CHECK(nfsk_statfs(v, &after) == 0 && !strcmp(after.volume_name, "Renamed NTFS"), "volume label survives remount");
-    CHECK(nfsk_getattr(v, meta, &a) == 0 && a.btime_sec == 946684800 && a.flags == 0, "creation time and flags survive remount");
+    CHECK(nfsk_getattr(v, meta, &a) == 0 && a.btime_sec == 946684800 && a.flags == 0 && a.mode == 0010 &&
+          has_payload(v, meta, "x") && nfsk_set_metadata(v, meta, &mode) == -EROFS,
+          "executable mode, content and timestamps survive read-only remount");
+    CHECK(nfsk_getattr(v, lookup(v, NFSK_ROOT_INO, "PreservedFlagsFile"), &a) == 0 &&
+          a.flags == UF_IMMUTABLE && a.mode == 0666, "Windows lock survives remount independently of mode");
     CHECK(nfsk_getattr(v, allocation, &a) == 0 && a.size == 65536 && a.alloc_size >= 65536, "preallocation survives close and remount");
     CHECK(nfsk_getattr(v, keep, &a) == 0 && a.size == 7 && a.alloc_size >= 65536 && has_payload(v, keep, "payload"),
           "reservation and unchanged small EOF both survive remount");

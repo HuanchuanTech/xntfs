@@ -73,6 +73,29 @@ struct VolumeConcurrencyTests {
         }
     }
 
+    @available(macOS 26.0, *)
+    private static func checkRejectedProbe(_ fs: ntfs3gFileSystem, resource: FSPathURLResource,
+                                           reason: String, phase: DiagnosticEvent.Phase,
+                                           codes: [Int32], function: String? = nil) async throws {
+        await withCheckedContinuation { continuation in
+            fs.probeResource(resource: resource) { result, error in
+                precondition(result?.result == .notRecognized && error == nil)
+                continuation.resume()
+            }
+        }
+        let history = await DiagnosticRecorder.shared.snapshot()
+        let event = history.events.last { $0.action == .probe }!
+        let data = try JSONEncoder().encode(event)
+        let saved = try JSONDecoder().decode(DiagnosticEvent.self, from: data)
+        precondition(saved.phase == phase && saved.fields["reason"] == reason)
+        precondition(saved.errors.map(\.code) == codes.map(Int.init) && saved.errors.allSatisfy { $0.domain == NSPOSIXErrorDomain })
+        if let function {
+            let source = saved.fields["source"] ?? ""
+            precondition(source.hasPrefix(function + ".") && Int(source.dropFirst(function.count + 1)) != nil)
+        }
+        precondition(!String(decoding: data, as: UTF8.self).contains(resource.url.lastPathComponent))
+    }
+
     static func verifyResourceLifecycle(_ image: String) async throws {
         guard #available(macOS 26.0, *) else { return }
         let resource = FSPathURLResource(url: URL(fileURLWithPath: image), writable: false)
@@ -126,12 +149,29 @@ struct VolumeConcurrencyTests {
         print("PASS: load/unload/check lifetimes serialize publication and release without blocking control callbacks")
 
         let missing = FSPathURLResource(url: URL(fileURLWithPath: image + ".missing", isDirectory: false), writable: false)
-        await withCheckedContinuation { continuation in
-            fs.probeResource(resource: missing) { result, error in
-                precondition(result?.result == .notRecognized && error == nil)
-                continuation.resume()
-            }
-        }
+        try await checkRejectedProbe(fs, resource: missing, reason: "backendOpen", phase: .failed, codes: [ENOENT])
+        let testURL = URL(fileURLWithPath: image).deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+        var sector = Data(repeating: 0, count: 512)
+        try sector.write(to: testURL, options: .withoutOverwriting)
+        defer { try? FileManager.default.removeItem(at: testURL) }
+        let testResource = FSPathURLResource(url: testURL, writable: false)
+        try await checkRejectedProbe(fs, resource: testResource, reason: "missingNTFSSignature", phase: .observed,
+                                     codes: [EINVAL], function: "ntfs_boot_sector_is_ntfs")
+        sector.replaceSubrange(3..<11, with: "NTFS    ".utf8)
+        try sector.write(to: testURL)
+        try await checkRejectedProbe(fs, resource: testResource, reason: "invalidBootSector", phase: .failed,
+                                     codes: [EINVAL], function: "ntfs_boot_sector_is_ntfs")
+        try Data().write(to: testURL)
+        try await checkRejectedProbe(fs, resource: testResource, reason: "deviceRead", phase: .failed,
+                                     codes: [EINVAL, EIO], function: "ntfs_volume_startup")
+        var diagnostic = nfsk_probe_diagnostic_t()
+        diagnostic.read_error = EIO
+        diagnostic.error_code = EIO
+        let original = NSError(domain: NSOSStatusErrorDomain, code: -36)
+        let chain = DiagnosticError.chain(diagnostic.reportError(resourceError: original))
+        precondition(chain.map(\.domain) == [NSPOSIXErrorDomain, NSOSStatusErrorDomain])
+        precondition(chain.map(\.code) == [Int(EIO), -36])
+        print("PASS: rejected probes preserve fallback, cause, source site and POSIX errors in diagnostic JSON")
         do { _ = try await load(fs, resource: missing); preconditionFailure("Missing resource loaded") }
         catch { precondition((error as NSError).code == Int(ENOENT)) }
         _ = try await load(fs, resource: resource)

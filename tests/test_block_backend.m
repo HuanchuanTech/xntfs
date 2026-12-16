@@ -51,6 +51,7 @@ static void require(BOOL ok, const char *message) {
 @property int malformedTransfer; /* 1=zero, 2=oversized, 3=unaligned short */
 @property BOOL failFlush, flushWithoutError;
 @property NSInteger errorCode;
+@property(strong) NSError *readError;
 @end
 @implementation MemoryBlock
 - (size_t)transferLength:(size_t)size {
@@ -67,7 +68,10 @@ static void require(BOOL ok, const char *message) {
 - (size_t)readInto:(void *)buffer startingAt:(off_t)offset length:(size_t)size error:(NSError **)error {
     [self validate:offset length:size];
     _reads++;
-    if (_reads == _failRead) { *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:_errorCode userInfo:nil]; return 0; }
+    if (_reads == _failRead) {
+        *error = _readError ?: [NSError errorWithDomain:NSPOSIXErrorDomain code:_errorCode userInfo:nil];
+        return 0;
+    }
     size_t n = [self transferLength:size];
     if (n <= size) memcpy(buffer, (const char *)_bytes.bytes + offset, n);
     _readBytes += MIN(n, size);
@@ -195,6 +199,23 @@ static void verify_failures(void) {
     r.writable = YES;
     void *readonly = nfsk_backend_from_block((__bridge void *)r, 0);
     CHECK(nfsk_block_pwrite(readonly, payload, 1, 16) == -1 && errno == EROFS, "caller read-only intent");
+    r.readError = [NSError errorWithDomain:NSOSStatusErrorDomain code:-36 userInfo:@{NSFilePathErrorKey: @"private"}];
+    r.failRead = r.reads + 1;
+    NSError *captured = nfsk_backend_capture_read_error(readonly, ^{
+        CHECK(nfsk_block_pread(readonly, out, 0, 4096) == -1 && errno == EIO, "resource error maps to POSIX I/O error");
+    });
+    CHECK([captured.domain isEqualToString:NSOSStatusErrorDomain] && captured.code == -36 && captured.userInfo.count == 0,
+          "probe retains original signed resource error without user info");
+    r.failRead = r.reads + 1;
+    captured = nfsk_backend_capture_read_error(readonly, ^{
+        CHECK(nfsk_block_pread(readonly, out, 1, 512) == -1, "unaligned read reports the device failure");
+        CHECK(nfsk_block_pread(readonly, out, r.bytes.length, 512) == 0, "later EOF has no resource NSError");
+    });
+    CHECK(!captured, "a later failed read cannot inherit an unrelated resource error");
+    captured = nfsk_backend_capture_read_error(readonly, ^{
+        CHECK(nfsk_block_pread(readonly, out, 0, 512) == 512, "later probe reads normally");
+    });
+    CHECK(!captured, "probe scopes do not inherit resource errors");
     nfsk_backend_free(readonly);
     nfsk_backend_free(b);
     CHECK(live_allocations == 0, "fault-path buffer ownership");

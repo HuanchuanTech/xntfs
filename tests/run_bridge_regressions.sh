@@ -58,6 +58,7 @@ if has_suite core; then
         -Dntfs_inode_real_close=nfsk_test_inode_real_close \
         -Dntfs_inode_sync=nfsk_test_inode_sync \
         -Dntfs_interix_types=nfsk_test_interix_types -Dntfs_attr_open=nfsk_test_attr_open \
+        -Dntfs_attr_add=nfsk_test_attr_add -Dntfs_attr_truncate=nfsk_test_attr_truncate \
         -Dntfs_attr_pread=nfsk_test_attr_pread -Dntfs_attr_pwrite=nfsk_test_attr_pwrite \
         -Dntfs_ucstombs=nfsk_test_ucstombs -Dmalloc=nfsk_test_malloc -Dfree=nfsk_test_free \
         -c "$bridge_source/ntfs_fskit.c" -o "$work/bridge.o"

@@ -3,18 +3,23 @@
 //  NTFS for macOS — reads/writes NTFS volumes via ntfs-3g + FSKit.
 //
 
+import AppKit
 import SwiftUI
 
 @main
 struct xntfsApp: App {
     @Environment(\.openWindow) private var openWindow
     @State private var model = AppModel()
+    @State private var review = ReviewPrompt()
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            ContentView(review: review)
                 .environment(model)
-                .task { model.start() }
+                .task {
+                    review.start()
+                    model.start()
+                }
                 .frame(minWidth: 720, minHeight: 460)
         }
         .windowResizability(.contentMinSize)
@@ -26,6 +31,10 @@ struct xntfsApp: App {
             }
             CommandGroup(replacing: .help) {
                 Button("Report a Problem...") { openWindow(id: "problem-report") }
+                Button("Rate xntfs") {
+                    let url = URL(string: "https://apps.apple.com/app/id6782636021?action=write-review")!
+                    if NSWorkspace.shared.open(url) { review.markRequested() }
+                }
                 Divider()
                 Link("GitHub", destination: URL(string: "https://github.com/HuanchuanTech/xntfs")!)
                 Link("GitHub Issues", destination: URL(string: "https://github.com/HuanchuanTech/xntfs/issues")!)

@@ -570,6 +570,10 @@ int main(int argc, char **argv) {
     attrs->nested_directory = empty;
     CHECK(nfsk_readdir_attributes(v, small, 0, attrs, collect_attributes) == 0 && attrs->count == 11 && !attrs->invalid,
           "combined enumeration matches every live attribute field for files, directories, links and special items");
+    record *hidden = named(attrs, "Hidden.txt");
+    nfsk_attr_t visible;
+    CHECK(hidden && nfsk_getattr(v, hidden->ino, &visible) == 0 && !(visible.flags & UF_HIDDEN),
+          "a Windows-hidden file is enumerated without macOS UF_HIDDEN");
     uint64_t attr_first_ino = attrs->entries[0].ino;
     free(attrs);
     for (int page = 1; page <= 64; page = page == 1 ? 7 : page == 7 ? 64 : 65) {

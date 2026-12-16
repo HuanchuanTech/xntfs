@@ -111,7 +111,7 @@ static void run_case(const struct scenario *s) {
         struct attrlist request = { .bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_CRTIME | ATTR_CMN_MODTIME };
         struct { struct timespec birth, modified; } times = { { 946684800, 0 }, { 946684801, 0 } };
         require(setattrlist(s->name, &request, &times, sizeof times, 0) == 0 &&
-                chflags(s->name, UF_HIDDEN) == 0 && chflags(s->name, 0) == 0 &&
+                chflags(s->name, UF_IMMUTABLE) == 0 && chflags(s->name, 0) == 0 &&
                 fsetxattr(fd, "user.preallocation", "native", 6, 0, 0) == 0, "metadata fixture");
     }
     if (s->reopen_first) {

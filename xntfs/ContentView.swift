@@ -4,12 +4,17 @@
 //  macOS 27 come from the mount table because they have no BSD device.
 //
 
+import AppKit
+import StoreKit
 import SwiftUI
 import UniformTypeIdentifiers
 
 struct ContentView: View {
+    let review: ReviewPrompt
     @Environment(AppModel.self) private var model
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.appearsActive) private var appearsActive
+    @Environment(\.requestReview) private var requestReview
     @State private var extStatus = ExtensionStatus()
     @State private var selection: NTFSDevice.ID?
     @State private var showDiagnostics = false
@@ -18,8 +23,10 @@ struct ContentView: View {
     @State private var pendingImage: PendingImage?
     @AppStorage("legacyExtensionGuidanceDismissed") private var legacyGuidanceDismissed = false
 
-    private var hasMountedXntfsVolume: Bool {
-        model.devices.contains { $0.state.isMounted && $0.mountedByXntfs }
+    private var readyForReview: Bool {
+        review.isEligible && scenePhase == .active && appearsActive &&
+        model.isIdleForReview && !showDiagnostics && !showError && !showAddImage && pendingImage == nil &&
+        (extStatus.state == .enabled || extStatus.state == .bundled) && extStatus.queryError == nil
     }
 
     var body: some View {
@@ -27,7 +34,7 @@ struct ContentView: View {
             if extStatus.state == .disabled || extStatus.state == .notInstalled {
                 ExtensionBanner(status: extStatus, onDiagnostics: { showDiagnostics = true })
             } else if extStatus.state.shouldShowLegacyGuidance(
-                dismissed: legacyGuidanceDismissed, hasMountedVolume: hasMountedXntfsVolume
+                dismissed: legacyGuidanceDismissed, hasMountedVolume: model.hasMountedXntfsVolume
             ) {
                 LegacyExtensionGuidance(
                     onDiagnostics: { showDiagnostics = true },
@@ -37,10 +44,21 @@ struct ContentView: View {
             mainContent
         }
         .task { await extStatus.refresh() }
-        .onChange(of: hasMountedXntfsVolume, initial: true) { _, mounted in
+        .onChange(of: model.hasMountedXntfsVolume, initial: true) { _, mounted in
+            if mounted { review.recordMount() }
             // Remember completed setup, without claiming the current switch state is known.
             if ExtensionStatus.needsLegacyCompatibility && mounted {
                 legacyGuidanceDismissed = true
+            }
+        }
+        .task(id: readyForReview) {
+            guard readyForReview else { return }
+            await review.requestIfReady {
+                guard readyForReview, NSApp.isActive, NSApp.modalWindow == nil,
+                      let window = NSApp.keyWindow, window.isMainWindow else { return false }
+                return window.isVisible && !window.isMiniaturized && window.attachedSheet == nil && window.sheetParent == nil
+            } request: {
+                requestReview()
             }
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in
@@ -51,6 +69,7 @@ struct ContentView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
+                review.refreshMountHistory()
                 model.refreshDevices()
                 Task { await extStatus.refresh() }
             }

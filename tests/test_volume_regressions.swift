@@ -41,21 +41,26 @@ struct VolumeRegressionTests {
 
         let create = FSItem.SetAttributesRequest()
         create.size = 123
-        create.mode = 0o600
+        create.mode = 0o700
         create.birthTime = timespec(tv_sec: 946684800, tv_nsec: 123456700)
         create.modifyTime = timespec(tv_sec: 946684801, tv_nsec: 0)
-        create.flags = UInt32(UF_HIDDEN)
+        create.flags = UInt32(UF_IMMUTABLE)
         let (item, _) = try await (volume as any FSVolume.Operations).createItem(named: FSFileName(string: "SwiftAttributes"), type: .file,
                                                    inDirectory: root, attributes: create)
         let get = FSItem.GetAttributesRequest()
-        get.wantedAttributes = [.size, .allocSize, .birthTime, .modifyTime, .flags, .linkCount]
+        get.wantedAttributes = [.size, .allocSize, .birthTime, .modifyTime, .flags, .mode, .linkCount]
         var attrs = try await volume.attributes(get, of: item)
         precondition(attrs.size == 123 && attrs.birthTime.tv_sec == 946684800 && attrs.birthTime.tv_nsec == 123456700)
-        precondition(attrs.modifyTime.tv_sec == 946684801 && attrs.flags == UInt32(UF_HIDDEN))
-        for attribute: FSItem.Attribute in [.size, .birthTime, .modifyTime, .flags] {
+        precondition(attrs.modifyTime.tv_sec == 946684801 && attrs.flags == UInt32(UF_IMMUTABLE) && attrs.mode == 0o700)
+        for attribute: FSItem.Attribute in [.size, .birthTime, .modifyTime, .flags, .mode] {
             precondition(create.wasAttributeConsumed(attribute))
         }
-        precondition(!create.wasAttributeConsumed(.mode))
+        try await expect(EPERM) { try await volume.openItem(item, modes: [.write]) }
+        try await expect(EPERM) { _ = try await volume.write(contents: Data([1]), to: item, at: 0) }
+        let unlock = FSItem.SetAttributesRequest()
+        unlock.flags = 0
+        attrs = try await volume.setAttributes(unlock, on: item)
+        precondition(attrs.flags == 0 && attrs.mode == 0o700 && unlock.wasAttributeConsumed(.flags))
         let update = FSItem.SetAttributesRequest()
         update.size = 456
         update.birthTime = timespec(tv_sec: 946684802, tv_nsec: 0)
@@ -65,18 +70,52 @@ struct VolumeRegressionTests {
         for attribute: FSItem.Attribute in [.size, .birthTime, .flags] { precondition(update.wasAttributeConsumed(attribute)) }
         let unsupported = FSItem.SetAttributesRequest()
         unsupported.size = 1
-        unsupported.flags = UInt32(UF_IMMUTABLE)
+        unsupported.flags = UInt32(UF_HIDDEN)
         try await expect(ENOTSUP) { _ = try await volume.setAttributes(unsupported, on: item) }
         attrs = try await volume.attributes(get, of: item)
         precondition(attrs.size == 456 && attrs.flags == 0)
         let flags = FSItem.SetAttributesRequest()
-        flags.flags = UInt32(UF_IMMUTABLE)
+        flags.flags = UInt32(UF_APPEND)
         try await expect(ENOTSUP) { _ = try await volume.setAttributes(flags, on: item) }
         let mode = FSItem.SetAttributesRequest()
-        mode.mode = 0o700
+        mode.mode = 0o400
         mode.modifyTime = timespec(tv_sec: 946684805, tv_nsec: 0)
         attrs = try await volume.setAttributes(mode, on: item)
-        precondition(attrs.mode == 0o666 && !mode.wasAttributeConsumed(.mode) && mode.wasAttributeConsumed(.modifyTime))
+        precondition(attrs.mode == 0o400 && attrs.flags == 0 && mode.wasAttributeConsumed(.mode) && mode.wasAttributeConsumed(.modifyTime))
+        let execute = FSItem.SetAttributesRequest()
+        execute.mode = 0o001
+        attrs = try await volume.setAttributes(execute, on: item)
+        precondition(attrs.mode == 0o001 && attrs.flags == 0 && execute.wasAttributeConsumed(.mode))
+        let publicNames = try await volume.xattrs(of: item)
+        precondition(publicNames.isEmpty)
+        let ops = volume as any FSVolume.Operations
+        let copied = FSItem.SetAttributesRequest()
+        copied.mode = 0o755
+        let (script, _) = try await ops.createItem(named: FSFileName(string: "CopiedScript"), type: .file,
+                                                  inDirectory: root, attributes: copied)
+        attrs = try await volume.attributes(get, of: script)
+        precondition(copied.wasAttributeConsumed(.mode) && attrs.mode == 0o755)
+        for bits: UInt32 in [0o700, 0o644, 0o666, 0o600, 0, 0o6751] {
+            let chmod = FSItem.SetAttributesRequest()
+            chmod.mode = bits
+            attrs = try await volume.setAttributes(chmod, on: script)
+            precondition(chmod.wasAttributeConsumed(.mode) && attrs.mode == (bits & 0o777))
+        }
+        let plain = FSItem.SetAttributesRequest()
+        plain.mode = 0o644
+        let (document, _) = try await ops.createItem(named: FSFileName(string: "CopiedDocument"), type: .file,
+                                                    inDirectory: root, attributes: plain)
+        attrs = try await volume.attributes(get, of: document)
+        precondition(attrs.mode == 0o666)
+        let search = FSItem.SetAttributesRequest()
+        search.mode = 0o755
+        let (folder, _) = try await ops.createItem(named: FSFileName(string: "CopiedDirectory"), type: .directory,
+                                                  inDirectory: root, attributes: search)
+        attrs = try await volume.attributes(get, of: folder)
+        precondition(!search.wasAttributeConsumed(.mode) && attrs.mode == 0o777)
+        for (name, object) in [("CopiedScript", script), ("CopiedDocument", document), ("CopiedDirectory", folder)] {
+            try await volume.removeItem(object, named: FSFileName(string: name), fromDirectory: root)
+        }
         try await expect(ENOTSUP) {
             _ = try await (volume as any FSVolume.Operations).createItem(named: FSFileName(string: "UnsupportedCreate"), type: .file,
                                             inDirectory: root, attributes: flags)
@@ -86,7 +125,7 @@ struct VolumeRegressionTests {
             _ = try await (volume as any FSVolume.Operations).createItem(named: FSFileName(string: "UnsupportedFIFO"), type: .fifo,
                                             inDirectory: root, attributes: FSItem.SetAttributesRequest())
         }
-        print("PASS: creation attributes, consumed fields, native times/hidden flags, unsupported metadata rejection")
+        print("PASS: create, copied modes, chmod, lock, unlock, native $LXMOD and unsupported flags")
 
         let linkAttrs = FSItem.SetAttributesRequest()
         linkAttrs.birthTime = timespec(tv_sec: 946684804, tv_nsec: 0)
@@ -107,7 +146,7 @@ struct VolumeRegressionTests {
                          again.string == retained.string)
             retainedTargets.append(("TargetOwnership-\(index)", retained))
         }
-        precondition(volume.supportedVolumeCapabilities.supportsSymbolicLinks && volume.supportedVolumeCapabilities.supportsHiddenFiles)
+        precondition(volume.supportedVolumeCapabilities.supportsSymbolicLinks && !volume.supportedVolumeCapabilities.supportsHiddenFiles)
         let identity = volume.volumeID
         let renamed = try await volume.setVolumeName(FSFileName(string: "Swift Rename"))
         precondition(renamed.string == "Swift Rename" && volume.name.string == "Swift Rename" && volume.volumeID == identity)
@@ -636,7 +675,7 @@ struct VolumeRegressionTests {
                     request.modifyTime = timespec(tv_sec: 946685001, tv_nsec: 123456700)
                     request.accessTime = timespec(tv_sec: 946685002, tv_nsec: 123456700)
                     request.birthTime = timespec(tv_sec: 946685003, tv_nsec: 123456700)
-                    request.flags = name == "root" ? 0 : UInt32(UF_HIDDEN)
+                    request.flags = before.type == .file ? UInt32(UF_IMMUTABLE) : 0
                     request.mode = 0o400; request.uid = 12345; request.gid = 12346
                     request.addedTime = timespec(tv_sec: 946685004, tv_nsec: 0)
                 }
@@ -654,9 +693,10 @@ struct VolumeRegressionTests {
                           "supported native fields apply despite backupTime")
                     check(after.size == (before.type == .file ? request.size : before.size) &&
                           request.wasAttributeConsumed(.size) == (before.type == .file), "size semantics survive optional backupTime")
-                    check(after.mode == before.mode && after.uid == before.uid && after.gid == before.gid &&
-                          !after.isValid(.addedTime) && [.mode, .uid, .gid, .addedTime].allSatisfy { !request.wasAttributeConsumed($0) },
-                          "existing ignored ownership and addedTime fields stay unconsumed")
+                    check(after.mode == before.mode && request.wasAttributeConsumed(.mode) == (before.type == .file) &&
+                          after.uid == before.uid && after.gid == before.gid &&
+                          !after.isValid(.addedTime) && [.uid, .gid, .addedTime].allSatisfy { !request.wasAttributeConsumed($0) },
+                          "unmarked directories ignore mode, ownership and addedTime stay unconsumed")
                 } else {
                     check(after.size == before.size && after.allocSize == before.allocSize && after.flags == before.flags &&
                           after.linkCount == before.linkCount && sameTime(after.modifyTime, before.modifyTime) &&
@@ -666,7 +706,7 @@ struct VolumeRegressionTests {
             }
         }
         let beforeErrors = try await volume.attributes(get, of: file)
-        let badFlags = backupRequest(); badFlags.size = 1; badFlags.flags = UInt32(UF_IMMUTABLE)
+        let badFlags = backupRequest(); badFlags.size = 1; badFlags.flags = UInt32(UF_HIDDEN)
         await rejected(ENOTSUP, "flags") { _ = try await volume.setAttributes(badFlags, on: file) }
         let badTime = backupRequest(); badTime.size = 1; badTime.modifyTime = timespec(tv_sec: 0, tv_nsec: -1)
         await rejected(EINVAL, "time") { _ = try await volume.setAttributes(badTime, on: file) }

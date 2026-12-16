@@ -539,13 +539,21 @@ static inline int is_reserved_mft(u64 mft_no) {
     return mft_no < (u64)FILE_first_user && mft_no != (u64)FILE_root;
 }
 
-/* Returns 1 = directory, 0 = non-directory, -1 = error (errno set). When the inode
+/* Windows also uses READONLY on directories to select folder customizations.
+ * Never lock a directory or clear its native attributes on a flags update. */
+static bool nfsk_locked(const ntfs_inode *ni) {
+    return !(ni->mrec->flags & MFT_RECORD_IS_DIRECTORY) && (ni->flags & FILE_ATTR_READONLY);
+}
+
+/* Preflight both sides of a rename and the target of a hard link before mutation.
+ * Returns 1 = directory, 0 = non-directory, -1 = error (errno set). When the inode
  * is a directory and empty_out != NULL, *empty_out is set to 1 (empty) or 0 (not).
  * A real emptiness-probe failure (EIO/corruption — NOT "directory not empty") is
  * reported as -1 with errno, so it is never silently turned into ENOTEMPTY. */
-static int nfsk_isdir(ntfs_volume *vol, u64 ref, int *empty_out) {
+static int nfsk_mutable_isdir(ntfs_volume *vol, u64 ref, int *empty_out) {
     ntfs_inode *ni = nfsk_inode_open(vol, ref);
     if (!ni) return -1;
+    if (nfsk_locked(ni)) { nfsk_inode_close(ni); errno = EPERM; return -1; }
     int isdir = (ni->mrec->flags & MFT_RECORD_IS_DIRECTORY) ? 1 : 0;
     int ret = isdir, saved = 0;
     if (empty_out) {
@@ -637,7 +645,12 @@ static struct ntfs_device *make_device(void *resource, nfsk_devctx **out_ctx) {
     c->resource = resource;
     c->pos = 0;
     struct ntfs_device *dev = ntfs_device_alloc("ntfs-fskit", 0, &fskit_io_ops, c);
-    if (!dev) { free(c); return NULL; }
+    if (!dev) {
+        int saved = errno;
+        free(c);
+        errno = saved;
+        return NULL;
+    }
     *out_ctx = c;
     return dev;
 }
@@ -740,14 +753,84 @@ ntfs_fskit_volume *nfsk_mount(void *resource, bool read_only, int *out_errno) {
     return w;
 }
 
-static int probe(void *resource, char *name_out, size_t name_cap, char **owned_name, uint64_t *serial_out) {
+/* libntfs has one process-wide log handler. Install it before any volumes run,
+ * and collect only errors from the synchronous library call on this thread. */
+static _Thread_local nfsk_probe_diagnostic_t *active_probe;
+static bool native_debug_logs;
+
+static int probe_log(const char *function, const char *file, int line, u32 level,
+                     void *data, const char *format, va_list args) {
+    nfsk_probe_diagnostic_t *diagnostic = active_probe;
+    if (diagnostic && (level & (NTFS_LOG_LEVEL_ERROR | NTFS_LOG_LEVEL_PERROR | NTFS_LOG_LEVEL_CRITICAL))) {
+        const char *reason = NULL;
+        /* Match only known library templates. Never format arguments or retain
+         * messages: they can contain volume names, paths or on-disk data. */
+        if (!strcmp(format, "NTFS signature is missing.\n"))
+            reason = "missingNTFSSignature";
+        else if (!strcmp(format, "$MFTMirr does not match $MFT (record %d).\n"))
+            reason = "mftMirrorMismatch";
+        else if (!strcmp(function, "ntfs_boot_sector_is_ntfs"))
+            reason = "invalidBootSector";
+
+        /* Keep the first error site even for unclassified failures. A decisive
+         * format check takes precedence over earlier, recoverable messages. */
+        if (reason || !diagnostic->function) {
+            diagnostic->reason = reason;
+            diagnostic->function = function;  /* libntfs passes __FUNCTION__ */
+            diagnostic->line = line;
+        }
+    }
+    return native_debug_logs ? ntfs_log_handler_outerr(function, file, line, level, data, format, args) : 0;
+}
+
+__attribute__((constructor))
+static void install_probe_log(void) {
+    /* Preserve the private library's default stderr/stdout handler in debug builds. */
+    native_debug_logs = (ntfs_log_get_levels() & NTFS_LOG_LEVEL_DEBUG) != 0;
+    ntfs_log_set_handler(probe_log);
+}
+
+static int probe(void *resource, char *name_out, size_t name_cap, char **owned_name, uint64_t *serial_out,
+                 nfsk_probe_diagnostic_t *diagnostic) {
     nfsk_devctx *ctx = NULL;
     struct ntfs_device *dev = make_device(resource, &ctx);
-    if (!dev) return 0;
+    if (!dev) {
+        if (diagnostic) *diagnostic = (nfsk_probe_diagnostic_t){ .reason = "deviceSetup", .error_code = errno };
+        return 0;
+    }
+    nfsk_probe_diagnostic_t *previous = active_probe;
+    active_probe = diagnostic;
+    errno = 0;
     ntfs_volume *vol = ntfs_device_mount(dev, NTFS_MNT_RDONLY | NTFS_MNT_FORENSIC);
-    if (!vol) { ntfs_device_free(dev); free(ctx); return 0; }
-    if (((name_out && name_cap) || owned_name) && nfsk_preserve_volume_name(vol)) {
-        ntfs_umount(vol, TRUE); free(ctx); return 0;
+    int open_error = errno;
+    active_probe = previous;
+    if (!vol) {
+        if (diagnostic) {
+            diagnostic->error_code = open_error;
+            diagnostic->read_error = ctx->last_read_error;
+            if (!diagnostic->reason)
+                diagnostic->reason = ctx->read_failures ? "deviceRead" : "volumeOpen";
+        }
+        ntfs_device_free(dev);
+        free(ctx);
+        return 0;
+    }
+    /* A successful open may have emitted recoverable errors. They do not
+     * describe a later name failure or a successful recognition. */
+    if (diagnostic) *diagnostic = (nfsk_probe_diagnostic_t){0};
+    if ((name_out && name_cap) || owned_name) {
+        uint64_t reads = ctx->read_failures;
+        int failed = nfsk_preserve_volume_name(vol);
+        if (failed || (owned_name && !vol->vol_name)) {
+            if (diagnostic) {
+                diagnostic->reason = failed ? "volumeName" : "missingVolumeName";
+                diagnostic->error_code = failed ? errno : 0;
+                if (ctx->read_failures != reads) diagnostic->read_error = ctx->last_read_error;
+            }
+            ntfs_umount(vol, TRUE);
+            free(ctx);
+            return 0;
+        }
     }
     if (name_out && name_cap) {
         name_out[0] = '\0';
@@ -762,13 +845,22 @@ static int probe(void *resource, char *name_out, size_t name_cap, char **owned_n
 }
 
 int nfsk_probe(void *resource, char *name_out, size_t name_cap, uint64_t *serial_out) {
-    return probe(resource, name_out, name_cap, NULL, serial_out);
+    return probe(resource, name_out, name_cap, NULL, serial_out, NULL);
 }
 
 int nfsk_probe_name_alloc(void *resource, char **name_out, uint64_t *serial_out) {
-    if (!name_out) return 0;
-    *name_out = NULL;
-    return probe(resource, NULL, 0, name_out, serial_out);
+    return nfsk_probe_with_diagnostics(resource, name_out, serial_out, NULL);
+}
+
+int nfsk_probe_with_diagnostics(void *resource, char **name_out, uint64_t *serial_out,
+                                nfsk_probe_diagnostic_t *diagnostic) {
+    if (name_out) *name_out = NULL;
+    if (diagnostic) *diagnostic = (nfsk_probe_diagnostic_t){0};
+    if (!resource || !name_out) {
+        if (diagnostic) *diagnostic = (nfsk_probe_diagnostic_t){ .reason = "probeArgument", .error_code = EINVAL };
+        return 0;
+    }
+    return probe(resource, NULL, 0, name_out, serial_out, diagnostic);
 }
 
 const char *nfsk_volume_name(ntfs_fskit_volume *v) {
@@ -1201,6 +1293,7 @@ static int nfsk_inode_type_size(ntfs_inode *ni, uint64_t *symlink_size) {
     if (!(ni->flags & FILE_ATTR_REPARSE_POINT)) {
         int type = nfsk_interix_type(ni);
         if (type < 0) return type;
+        if (type == NTFS_DT_UNKNOWN) return 0; /* opaque data cannot authorize $LXMOD */
         if (type != NTFS_DT_LNK) return map_dt(type);
     }
     int operation_error;
@@ -1218,6 +1311,97 @@ static int nfsk_inode_type(ntfs_inode *ni) {
     return nfsk_inode_type_size(ni, NULL);
 }
 
+/* Linux/WSL store the file type and mode as one little-endian u32 in
+ * $LXMOD, inside the shared unnamed EA list. Never derive the item type,
+ * ownership or privileged bits from external media. Only keep offsets and
+ * old values across writes, which can move resident attribute records. */
+#define NFSK_LXMOD "$LXMOD"
+enum {
+    LXMOD_NAME = sizeof(NFSK_LXMOD) - 1,
+    LXMOD_VALUE = offsetof(EA_ATTR, name) + LXMOD_NAME + 1,
+    LXMOD_SIZE = (LXMOD_VALUE + sizeof(le32) + 3) & ~3,
+    LXMOD_PACKED = 5 + LXMOD_NAME + sizeof(le32), /* no next offset or padding */
+    NFSK_MAX_EA = 65536,
+};
+
+typedef struct {
+    EA_INFORMATION info;
+    size_t size, value_at, zero_tail_length;
+    le32 old_mode;
+} nfsk_mode_ea;
+
+static int nfsk_parse_mode_ea(const u8 *bytes, nfsk_mode_ea *ea, u32 kind) {
+    size_t packed = 0, required = 0;
+    for (size_t pos = 0; pos < ea->size; ) {
+        size_t left = ea->size - pos;
+        if (left < offsetof(EA_ATTR, name)) return -EEXIST;
+        const EA_ATTR *entry = (const EA_ATTR *)(bytes + pos);
+        size_t value = offsetof(EA_ATTR, name) + entry->name_length + 1;
+        size_t length = le16_to_cpu(entry->value_length);
+        size_t padded = (value + length + 3) & ~(size_t)3;
+        size_t next = le32_to_cpu(entry->next_entry_offset);
+        /* Some writers terminate the last record with zero. */
+        if (!next) {
+            if (padded != left) return -EEXIST;
+            next = ea->zero_tail_length = left;
+        }
+        if (!entry->name_length || next != padded || next > left ||
+            bytes[pos + value - 1] != 0 || memchr(entry->name, 0, entry->name_length)) return -EEXIST;
+        packed += 5 + entry->name_length + length;
+        if (entry->flags & NEED_EA) required++;
+        if (entry->name_length == LXMOD_NAME && !memcmp(entry->name, NFSK_LXMOD, LXMOD_NAME)) {
+            if (length != sizeof(le32) || ea->value_at) return -EEXIST;
+            ea->value_at = pos + value;
+            memcpy(&ea->old_mode, bytes + ea->value_at, sizeof(le32));
+            if ((le32_to_cpu(ea->old_mode) & ~07777u) != kind) return -EEXIST;
+        }
+        pos += next;
+    }
+    if (packed != le16_to_cpu(ea->info.ea_length) ||
+        required != le16_to_cpu(ea->info.need_ea_count)) return -EEXIST;
+    return 0;
+}
+
+/* Missing is ordinary. Conflicting records stay opaque and cannot grant +x
+ * or be overwritten. Propagate device errors rather than treating them as
+ * absent permissions. */
+static int nfsk_load_mode_ea(ntfs_inode *ni, u32 kind, nfsk_mode_ea *ea) {
+    memset(ea, 0, sizeof(*ea));
+    /* Avoid allocating an attribute handle for every plain directory entry. */
+    errno = 0;
+    if (!ntfs_attr_exist(ni, AT_EA, AT_UNNAMED, 0))
+        return errno == ENOENT ? 0 : -(errno ? errno : EIO);
+
+    ntfs_attr *info = ntfs_attr_open(ni, AT_EA_INFORMATION, AT_UNNAMED, 0);
+    if (!info) return errno == ENOENT ? -EEXIST : -(errno ? errno : EIO);
+    if (info->data_size != sizeof(ea->info) || info->data_flags) {
+        ntfs_attr_close(info);
+        return -EEXIST;
+    }
+    s64 n = ntfs_attr_pread(info, 0, sizeof(ea->info), &ea->info);
+    int error = errno;
+    ntfs_attr_close(info);
+    if (n != sizeof(ea->info)) return -(n < 0 && error ? error : EIO);
+    ea->size = le32_to_cpu(ea->info.ea_query_length);
+    if (!ea->size || ea->size > NFSK_MAX_EA) return -EEXIST;
+
+    ntfs_attr *list = ntfs_attr_open(ni, AT_EA, AT_UNNAMED, 0);
+    if (!list) return -(errno ? errno : EIO);
+    if (list->data_size != (s64)ea->size || list->data_flags) {
+        ntfs_attr_close(list);
+        return -EEXIST;
+    }
+    u8 small[128];
+    u8 *bytes = ea->size <= sizeof(small) ? small : malloc(ea->size);
+    if (!bytes) { ntfs_attr_close(list); return -ENOMEM; }
+    n = ntfs_attr_pread(list, 0, ea->size, bytes);
+    int rc = n == (s64)ea->size ? nfsk_parse_mode_ea(bytes, ea, kind) :
+             -(n < 0 && errno ? errno : EIO);
+    ntfs_attr_close(list);
+    if (bytes != small) free(bytes);
+    return rc;
+}
+
 static int nfsk_inode_attributes(ntfs_fskit_volume *v, ntfs_inode *ni,
                                   uint64_t parent, nfsk_attr_t *out) {
     memset(out, 0, sizeof(*out));
@@ -1230,9 +1414,8 @@ static int nfsk_inode_attributes(ntfs_fskit_volume *v, ntfs_inode *ni,
     out->nlink = le16_to_cpu(ni->mrec->link_count);
     bool retained = nfsk_has_retention(v->vol, ni->mft_no);
     if (retained && out->nlink) out->nlink--;
-    /* Formatters may mark the NTFS root HIDDEN | SYSTEM. Exposing HIDDEN here
-     * hides the entire mounted volume in macOS, not just an ordinary item. */
-    out->flags = ni->mft_no != FILE_root && (ni->flags & FILE_ATTR_HIDDEN) ? UF_HIDDEN : 0;
+    /* Keep Windows HIDDEN on disk without hiding the item in Finder. */
+    out->flags = nfsk_locked(ni) ? UF_IMMUTABLE : 0;
 
     uint64_t symlink_size = 0;
     int type = nfsk_inode_type_size(ni, &symlink_size);
@@ -1263,7 +1446,16 @@ static int nfsk_inode_attributes(ntfs_fskit_volume *v, ntfs_inode *ni,
                   ntfs_attr_close(na); }
         else if (errno == ENOENT) { out->size = (uint64_t)ni->data_size; out->alloc_size = (uint64_t)ni->allocated_size; }
         else return -(errno ? errno : EIO);
-        out->mode = (ni->flags & FILE_ATTR_READONLY) ? 0444 : 0666;
+        out->mode = 0666;
+    }
+    if (type == NFSK_TYPE_FILE || type == NFSK_TYPE_DIR) {
+        nfsk_mode_ea ea;
+        int rc = nfsk_load_mode_ea(ni, type == NFSK_TYPE_DIR ? S_IFDIR : S_IFREG, &ea);
+        if (rc && rc != -EEXIST) return rc;
+        if (!rc && ea.value_at) {
+            out->has_mode_ea = true;
+            out->mode = le32_to_cpu(ea.old_mode) & 0777;
+        }
     }
     fill_times(out, ni);
     return 0;
@@ -1548,8 +1740,7 @@ lookup_position:
             const FILE_NAME_ATTR *fn = &entry->key.file_name;
             MFT_REF ref = le64_to_cpu(entry->indexed_file);
             FILE_ATTR_FLAGS flags = fn->file_attributes;
-            if (fn->file_name_type == FILE_NAME_DOS || MREF(ref) < FILE_first_user ||
-                ((flags & FILE_ATTR_HIDDEN) && !NVolShowHidFiles(v->vol))) goto next_entry;
+            if (fn->file_name_type == FILE_NAME_DOS || MREF(ref) < FILE_first_user) goto next_entry;
             if (nfsk_is_retention_name(v->vol, dir->mft_no, fn->file_name, fn->file_name_length)) goto next_entry;
 
             char ascii_name[256], *allocated_name = NULL;
@@ -1620,11 +1811,15 @@ int nfsk_readdir_attributes(ntfs_fskit_volume *v, uint64_t dir_ino, int64_t star
  * data or allocation before returning ENOSPC/EIO. Refuse before mutation rather
  * than promise rollback. Existing streams are identified by their own flags;
  * absent named DATA follows the same inheritance rules as ntfs_attr_add. */
-static int nfsk_data_mutation_error(const ntfs_inode *ni, const ntfs_attr *attr) {
+static int nfsk_compression_error(const ntfs_inode *ni, const ntfs_attr *attr) {
     if (attr) return (attr->data_flags & ATTR_COMPRESSION_MASK) ? ENOTSUP : 0;
     return ((ni->flags & FILE_ATTR_COMPRESSED) && ni->vol->major_ver >= 3 &&
             NVolCompression(ni->vol) && ni->vol->cluster_size <= MAX_COMPRESSION_CLUSTER_SIZE)
            ? ENOTSUP : 0;
+}
+
+static int nfsk_data_mutation_error(const ntfs_inode *ni, const ntfs_attr *attr) {
+    return nfsk_locked(ni) ? EPERM : nfsk_compression_error(ni, attr);
 }
 
 int nfsk_check_write_access(ntfs_fskit_volume *v, uint64_t ino) {
@@ -1635,7 +1830,8 @@ int nfsk_check_write_access(ntfs_fskit_volume *v, uint64_t ino) {
     if (!ni) return -(errno ? errno : EIO);
     int type = nfsk_inode_type(ni);
     int saved = type < 0 ? -type : 0;
-    if (type == NFSK_TYPE_FILE) {
+    /* Opaque items still use the regular-file data path in FSKit. */
+    if (type == NFSK_TYPE_FILE || type == NFSK_TYPE_UNKNOWN) {
         ntfs_attr *attr = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
         if (!attr) saved = errno ? errno : EIO;
         else {
@@ -2167,17 +2363,135 @@ int nfsk_remove(ntfs_fskit_volume *v, uint64_t dir_ino, const char *name_utf8) {
     if (is_reserved_mft(MREF(mref))) { free(uname); nfsk_inode_close(dir); return -EPERM; }  /* don't remove metadata */
     ntfs_inode *ni = nfsk_inode_open(v->vol, mref);
     if (!ni) { int e = errno; free(uname); nfsk_inode_close(dir); return -e; }
+    if (nfsk_locked(ni)) {
+        free(uname); nfsk_inode_close(ni); nfsk_inode_close(dir);
+        return -EPERM;
+    }
     int rc = nfsk_delete(v->vol, ni, dir, uname, ulen);
     int e = rc ? (errno ? errno : EIO) : 0;
     free(uname);
     return rc ? -e : 0;
 }
 
+static int nfsk_write_ea_part(ntfs_inode *ni, ATTR_TYPES type, size_t offset,
+                              const void *bytes, size_t length) {
+    ntfs_attr *na = ntfs_attr_open(ni, type, AT_UNNAMED, 0);
+    if (!na) return -(errno ? errno : EIO);
+    s64 n = ntfs_attr_pwrite(na, offset, length, bytes);
+    int rc = n == (s64)length ? 0 : -(n < 0 && errno ? errno : EIO);
+    ntfs_attr_close(na);
+    return rc;
+}
+
+/* Restore only the bytes changed by this operation. Never delete a pre-existing
+ * EA list, even when we added the only mode entry. */
+static void nfsk_restore_mode_ea(ntfs_inode *ni, const nfsk_mode_ea *old) {
+    int rc = 0;
+    if (old->value_at) {
+        rc = nfsk_write_ea_part(ni, AT_EA, old->value_at, &old->old_mode, sizeof(le32));
+    } else if (old->size) {
+        ntfs_attr *list = ntfs_attr_open(ni, AT_EA, AT_UNNAMED, 0);
+        if (!list) rc = -1;
+        else {
+            if (list->data_size > (s64)old->size) rc = ntfs_attr_truncate(list, old->size);
+            ntfs_attr_close(list);
+        }
+        if (old->zero_tail_length) {
+            le32 zero = 0;
+            if (nfsk_write_ea_part(ni, AT_EA, old->size - old->zero_tail_length,
+                                   &zero, sizeof(zero))) rc = -1;
+        }
+        if (nfsk_write_ea_part(ni, AT_EA_INFORMATION, 0, &old->info, sizeof(old->info))) rc = -1;
+    } else {
+        if (ntfs_attr_remove(ni, AT_EA, AT_UNNAMED, 0)) rc = -1;
+        if (ntfs_attr_remove(ni, AT_EA_INFORMATION, AT_UNNAMED, 0)) rc = -1;
+    }
+    if (rc) {
+        nfsk_devctx *ctx = volume_context(ni->vol);
+        ctx->fatal_writeback_error = ctx->writeback_error = EIO;
+    }
+}
+
+static int nfsk_append_mode_ea(ntfs_inode *ni, const nfsk_mode_ea *old, le32 value) {
+    if (ni->vol->major_ver < 3) return -ENOTSUP;
+    size_t packed = le16_to_cpu(old->info.ea_length) + LXMOD_PACKED;
+    if (packed > UINT16_MAX || old->size + LXMOD_SIZE > NFSK_MAX_EA) return -EFBIG;
+    EA_INFORMATION info = old->info;
+    info.ea_length = cpu_to_le16(packed);
+    info.ea_query_length = cpu_to_le32(old->size + LXMOD_SIZE);
+    u8 bytes[LXMOD_SIZE] = {0};
+    EA_ATTR *entry = (EA_ATTR *)bytes;
+    entry->next_entry_offset = cpu_to_le32(LXMOD_SIZE);
+    entry->name_length = LXMOD_NAME;
+    entry->value_length = cpu_to_le16(sizeof(value));
+    memcpy(entry->name, NFSK_LXMOD, LXMOD_NAME);
+    memcpy(bytes + LXMOD_VALUE, &value, sizeof(value));
+
+    if (!old->size) {
+        /* Refuse to replace orphaned metadata. Add both records with their
+         * final contents and remove the first if the second cannot fit. */
+        ntfs_attr *orphan = ntfs_attr_open(ni, AT_EA_INFORMATION, AT_UNNAMED, 0);
+        if (orphan) { ntfs_attr_close(orphan); return -EEXIST; }
+        if (errno != ENOENT) return -(errno ? errno : EIO);
+        if (ntfs_attr_add(ni, AT_EA_INFORMATION, AT_UNNAMED, 0, (const u8 *)&info, sizeof(info)))
+            return -(errno ? errno : EIO);
+        if (ntfs_attr_add(ni, AT_EA, AT_UNNAMED, 0, bytes, sizeof(bytes))) {
+            int rc = -(errno ? errno : EIO);
+            if (ntfs_attr_remove(ni, AT_EA_INFORMATION, AT_UNNAMED, 0)) {
+                nfsk_devctx *ctx = volume_context(ni->vol);
+                ctx->fatal_writeback_error = ctx->writeback_error = EIO;
+            }
+            return rc;
+        }
+    } else {
+        int rc = nfsk_write_ea_part(ni, AT_EA, old->size, bytes, sizeof(bytes));
+        if (!rc && old->zero_tail_length) {
+            le32 next = cpu_to_le32(old->zero_tail_length);
+            rc = nfsk_write_ea_part(ni, AT_EA, old->size - old->zero_tail_length,
+                                    &next, sizeof(next));
+        }
+        if (!rc) rc = nfsk_write_ea_part(ni, AT_EA_INFORMATION, 0, &info, sizeof(info));
+        if (rc) { nfsk_restore_mode_ea(ni, old); return rc; }
+    }
+    NInoFileNameSetDirty(ni);
+    return 0;
+}
+
+/* 1 changed, 0 unchanged, negative errno on error. A directory's search
+ * bits never create a new EA. A saved 0000 or 0666 is still a saved mode. */
+static int nfsk_change_mode(ntfs_inode *ni, int type, u32 requested, nfsk_mode_ea *old) {
+    if (type != NFSK_TYPE_FILE && type != NFSK_TYPE_DIR) return type < 0 ? type : -ENOTSUP;
+    u32 kind = type == NFSK_TYPE_DIR ? S_IFDIR : S_IFREG;
+    bool create = type == NFSK_TYPE_FILE && (requested & 0111);
+    int rc = nfsk_load_mode_ea(ni, kind, old);
+    if (rc) return rc == -EEXIST && !create ? 0 : rc;
+    le32 value = cpu_to_le32(kind | (requested & 0777));
+    if (old->value_at) {
+        if (old->old_mode == value) return 0;
+        rc = nfsk_write_ea_part(ni, AT_EA, old->value_at, &value, sizeof(value));
+        if (rc) nfsk_restore_mode_ea(ni, old);
+    } else {
+        if (!create) return 0;
+        /* Keep the existing first-execute restriction on compressed files. */
+        if (nfsk_compression_error(ni, NULL)) return -EPERM;
+        rc = nfsk_append_mode_ea(ni, old, value);
+    }
+    return rc ? rc : 1;
+}
+
 int nfsk_truncate(ntfs_fskit_volume *v, uint64_t ino, uint64_t size) {
+    return nfsk_truncate_for_setattr(v, ino, size, NULL);
+}
+
+int nfsk_truncate_for_setattr(ntfs_fskit_volume *v, uint64_t ino, uint64_t size, const nfsk_metadata_t *m) {
     if (!v || !v->vol) return -EINVAL;
     if (v->read_only) return -EROFS;
     if (size > INT64_MAX) return -EFBIG;
     if (is_reserved_mft(to_mref(ino))) return -EPERM;
+    if (m) {
+        int error = nfsk_validate_metadata(m);
+        if (error) return error;
+    }
     ntfs_inode *ni = nfsk_inode_open(v->vol, to_mref(ino));
     if (!ni) return -errno;
     int type = nfsk_inode_type(ni);
@@ -2193,6 +2507,23 @@ int nfsk_truncate(ntfs_fskit_volume *v, uint64_t ino, uint64_t size) {
         ntfs_attr_close(na);
         nfsk_inode_close(ni);
         return -mutation_error;
+    }
+    /* EA allocation and writes can fail even after a successful lookup.
+     * Do them before discarding bytes. Undo the mode if resizing fails. */
+    nfsk_mode_ea old;
+    int changed = 0;
+    if (m && (m->valid & NFSK_SET_MODE)) {
+        /* A short non-hidden SYSTEM file becomes an Interix FIFO/socket. */
+        if (size <= 1 && (ni->flags & (FILE_ATTR_SYSTEM | FILE_ATTR_HIDDEN | FILE_ATTR_REPARSE_POINT))
+                         == FILE_ATTR_SYSTEM)
+            changed = -ENOTSUP;
+        else
+            changed = nfsk_change_mode(ni, type, m->mode, &old);
+        if (changed < 0) {
+            ntfs_attr_close(na);
+            nfsk_inode_close(ni);
+            return changed;
+        }
     }
     int rc = nfsk_prepare_compressed(na);
     if (!rc && (na->data_flags & ATTR_COMPRESSION_MASK) && size > (uint64_t)na->data_size &&
@@ -2211,6 +2542,7 @@ int nfsk_truncate(ntfs_fskit_volume *v, uint64_t ino, uint64_t size) {
     if (rc && v->devctx->compressed_pending == nfsk_inode_reference(ni))
         v->devctx->compressed_safe_from = INT64_MAX;
     ntfs_attr_close(na);
+    if (rc && changed) nfsk_restore_mode_ea(ni, &old);
     if (!rc) { ni->flags |= FILE_ATTR_ARCHIVE; ntfs_inode_update_times(ni, NTFS_UPDATE_MCTIME); }
     if (nfsk_inode_close(ni) && !e) e = errno ? errno : EIO;
     return e ? -e : 0;
@@ -2232,11 +2564,11 @@ static bool nfsk_valid_time(int64_t sec, int64_t nsec) {
 }
 
 int nfsk_validate_metadata(const nfsk_metadata_t *m) {
-    if (!m || (m->valid & ~(NFSK_SET_MTIME | NFSK_SET_ATIME | NFSK_SET_BTIME | NFSK_SET_FLAGS))) return -EINVAL;
+    if (!m || (m->valid & ~(NFSK_SET_MTIME | NFSK_SET_ATIME | NFSK_SET_BTIME | NFSK_SET_FLAGS | NFSK_SET_MODE))) return -EINVAL;
     if (((m->valid & NFSK_SET_MTIME) && !nfsk_valid_time(m->mtime_sec, m->mtime_nsec)) ||
         ((m->valid & NFSK_SET_ATIME) && !nfsk_valid_time(m->atime_sec, m->atime_nsec)) ||
         ((m->valid & NFSK_SET_BTIME) && !nfsk_valid_time(m->btime_sec, m->btime_nsec))) return -EINVAL;
-    if ((m->valid & NFSK_SET_FLAGS) && (m->flags & ~UF_HIDDEN)) return -ENOTSUP;
+    if ((m->valid & NFSK_SET_FLAGS) && (m->flags & ~UF_IMMUTABLE)) return -ENOTSUP;
     return 0;
 }
 
@@ -2251,33 +2583,37 @@ int nfsk_set_metadata(ntfs_fskit_volume *v, uint64_t ino, const nfsk_metadata_t 
         /* The root is always visible in macOS. Clearing its exposed flags is
          * a no-op; retain the original NTFS flags for other operating systems.
          * Resolve flag-only requests before opening an inode for writeback. */
-        if (m->flags & UF_HIDDEN) return -ENOTSUP;
+        if (m->flags) return -ENOTSUP;
         fields &= ~NFSK_SET_FLAGS;
         if (!fields) return 0;
     }
     ntfs_inode *ni = nfsk_inode_open(v->vol, to_mref(ino));
     if (!ni) return -errno;
-    /* HIDDEN distinguishes some Interix special files from ordinary data. */
-    if ((fields & NFSK_SET_FLAGS) &&
-        (!!(m->flags & UF_HIDDEN) != !!(ni->flags & FILE_ATTR_HIDDEN)) &&
-        !(ni->flags & FILE_ATTR_REPARSE_POINT) &&
-        (ni->flags & FILE_ATTR_SYSTEM)) {
-        int type = nfsk_interix_type(ni);
-        int error = type < 0 ? -type :
-                    (type != NTFS_DT_REG ? ENOTSUP : 0);
-        if (error) {
-            nfsk_inode_close(ni);
-            return -error;
-        }
+    bool locked = nfsk_locked(ni);
+    if ((fields & NFSK_SET_FLAGS) && !!(m->flags & UF_IMMUTABLE) == locked)
+        fields &= ~NFSK_SET_FLAGS;
+    if ((fields & NFSK_SET_FLAGS) && (ni->mrec->flags & MFT_RECORD_IS_DIRECTORY)) {
+        nfsk_inode_close(ni);
+        return -ENOTSUP;
+    }
+    if (locked && fields && !(fields & NFSK_SET_FLAGS)) {
+        nfsk_inode_close(ni);
+        return -EPERM;
+    }
+    nfsk_mode_ea old;
+    if (fields & NFSK_SET_MODE) {
+        int changed = nfsk_change_mode(ni, nfsk_inode_type(ni), m->mode, &old);
+        if (changed < 0) { nfsk_inode_close(ni); return changed; }
+        if (!changed) fields &= ~NFSK_SET_MODE;
     }
     if (fields & NFSK_SET_FLAGS) {
-        /* This API takes a complete native-endian mask. Preserve every flag
-         * other than HIDDEN, including directory compression and private bits. */
+        /* Keep HIDDEN and all unrelated native attributes intact. */
         u32 attributes = le32_to_cpu(ni->flags);
-        if (m->flags & UF_HIDDEN) attributes |= le32_to_cpu(FILE_ATTR_HIDDEN);
-        else attributes &= ~le32_to_cpu(FILE_ATTR_HIDDEN);
+        if (m->flags & UF_IMMUTABLE) attributes |= le32_to_cpu(FILE_ATTR_READONLY);
+        else attributes &= ~le32_to_cpu(FILE_ATTR_READONLY);
         if (ntfs_set_ntfs_attrib(ni, (const char *)&attributes, sizeof(attributes), 0)) {
             int error = errno ? errno : EIO;
+            if (fields & NFSK_SET_MODE) nfsk_restore_mode_ea(ni, &old);
             nfsk_inode_close(ni);
             return -error;
         }
@@ -2487,7 +2823,7 @@ int nfsk_rename(ntfs_fskit_volume *v, uint64_t src_dir, const char *src_name,
     }
     if (is_reserved_mft(MREF(sref))) { e = EPERM; rc = -1; goto out; }  /* can't move metadata */
 
-    src_isdir = nfsk_isdir(vol, sref, NULL);
+    src_isdir = nfsk_mutable_isdir(vol, sref, NULL);
     if (src_isdir < 0) { e = errno ? errno : EIO; rc = -1; goto out; }
     /* Moving a directory into its own subtree would create a cycle (mv A A/B/C). */
     if (src_isdir && src_dir != dst_dir) {
@@ -2517,7 +2853,7 @@ int nfsk_rename(ntfs_fskit_volume *v, uint64_t src_dir, const char *src_name,
         if (is_reserved_mft(MREF(dref))) { e = EPERM; rc = -1; goto out; }  /* don't clobber metadata */
         /* POSIX type compatibility + empty-target checks, before any mutation. */
         int dst_empty = 0;
-        int dst_isdir = nfsk_isdir(vol, dref, &dst_empty);
+        int dst_isdir = nfsk_mutable_isdir(vol, dref, &dst_empty);
         if (dst_isdir < 0) { e = errno ? errno : EIO; rc = -1; goto out; }
         if (dst_isdir && !src_isdir)  { e = EISDIR;    rc = -1; goto out; }  /* file over dir      */
         if (!dst_isdir && src_isdir)  { e = ENOTDIR;   rc = -1; goto out; }  /* dir over non-dir   */
@@ -2553,7 +2889,7 @@ int nfsk_link(ntfs_fskit_volume *v, uint64_t target_ino, uint64_t dir_ino,
     if (is_reserved_mft(to_mref(target_ino)) || is_reserved_mft(to_mref(dir_ino))) {
         if (out_errno) *out_errno = EPERM; return -1;
     }
-    int isdir = nfsk_isdir(v->vol, to_mref(target_ino), NULL);
+    int isdir = nfsk_mutable_isdir(v->vol, to_mref(target_ino), NULL);
     if (isdir < 0) { if (out_errno) *out_errno = errno ? errno : EIO; return -1; }
     /* FSKit expects ENOTSUP when hard links aren't supported for the object's type (a dir). */
     if (isdir)     { if (out_errno) *out_errno = ENOTSUP; return -1; }
@@ -2720,6 +3056,7 @@ int64_t nfsk_preallocate(ntfs_fskit_volume *v, uint64_t ino, int64_t offset,
     ntfs_attr *data = NULL;
     ntfs_attr_search_ctx *search = NULL;
     int64_t result = 0;
+    if (nfsk_locked(ni)) { result = -EPERM; goto done; }
     int type = nfsk_inode_type(ni);
     if (type < 0) { result = type; goto done; }
     if (type != NFSK_TYPE_FILE) { result = type == NFSK_TYPE_DIR ? -EISDIR : -ENOTSUP; goto done; }

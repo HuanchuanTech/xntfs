@@ -24,6 +24,7 @@ static int block_read_calls, block_write_calls, fail_all_writes;
 static int injected_write_errno = EBUSY;
 static int attr_read_calls, attr_write_calls, unsafe_attr_calls;
 static int inspect_write_range, injected_read_errno, close_countdown;
+static int fail_ea_add, fail_ea_write, fail_data_resize;
 static s64 observed_write_offset, observed_write_count;
 static struct ntfs_device *observed_device;
 static ntfs_volume *observed_volume;
@@ -165,7 +166,22 @@ s64 nfsk_test_attr_pread(ntfs_attr *na, s64 offset, s64 count, void *buffer) {
     if (injected_read_errno) { errno = injected_read_errno; return -1; }
     return ntfs_attr_pread(na, offset, count, buffer);
 }
+int nfsk_test_attr_add(ntfs_inode *ni, ATTR_TYPES type, ntfschar *name, u8 len, const u8 *value, s64 size) {
+    if (fail_ea_add && type == AT_EA) {
+        fail_ea_add = 0; errno = ENOSPC; return -1;
+    }
+    return ntfs_attr_add(ni, type, name, len, value, size);
+}
+int nfsk_test_attr_truncate(ntfs_attr *na, s64 size) {
+    if (fail_data_resize && na->type == AT_DATA && !na->name_len) {
+        fail_data_resize = 0; errno = ENOSPC; return -1;
+    }
+    return ntfs_attr_truncate(na, size);
+}
 s64 nfsk_test_attr_pwrite(ntfs_attr *na, s64 offset, s64 count, const void *buffer) {
+    if (fail_ea_write && na->type == AT_EA) {
+        fail_ea_write = 0; errno = EIO; return -1;
+    }
     attr_write_calls++;
     observed_device = na->ni->vol->dev;
     observed_volume = na->ni->vol;
@@ -799,15 +815,15 @@ static void verify_metadata_classification(ntfs_fskit_volume *v) {
             special_read_armed = 0;
             CHECK(result == 0 && special_read_hits == 0 && nfsk_getattr(v, fixture->ino, &before) == 0 &&
                   before.mtime_sec == allowed.mtime_sec,
-                  "timestamp-only and unchanged-hidden requests need no special-type read");
+                  "timestamp-only and unchanged-lock requests need no special-type read");
         }
         metadata_preserved[item] = before;
         for (unsigned fault = 0; fault < sizeof errors / sizeof errors[0]; fault++) {
             for (int mixed = 0; mixed < 2; mixed++) {
                 require_fixture(nfsk_getattr(v, fixture->ino, &before) == 0, "metadata fault baseline");
-                nfsk_metadata_t request = { .valid = NFSK_SET_FLAGS |
+                nfsk_metadata_t request = { .valid = NFSK_SET_MODE | NFSK_SET_FLAGS |
                         (mixed ? NFSK_SET_MTIME | NFSK_SET_ATIME | NFSK_SET_BTIME : 0),
-                    .flags = before.flags ^ UF_HIDDEN,
+                    .mode = 0755, .flags = UF_IMMUTABLE,
                     .mtime_sec = 1200000000 + fault, .atime_sec = 1200000100 + fault,
                     .btime_sec = 1200000200 + fault };
                 special_read_errno = errors[fault]; special_short_prefix = fault == 4;
@@ -824,7 +840,7 @@ static void verify_metadata_classification(ntfs_fskit_volume *v) {
             }
         }
         require_fixture(nfsk_getattr(v, fixture->ino, &before) == 0, "metadata close-fault baseline");
-        nfsk_metadata_t request = { .valid = NFSK_SET_FLAGS, .flags = before.flags ^ UF_HIDDEN };
+        nfsk_metadata_t request = { .valid = NFSK_SET_MODE, .mode = 0755 };
         special_read_errno = ENXIO; arm_special_read(fixture); close_countdown = 1;
         int result = nfsk_set_metadata(v, fixture->ino, &request);
         special_read_armed = 0;
@@ -834,15 +850,20 @@ static void verify_metadata_classification(ntfs_fskit_volume *v) {
               !memcmp(&before, &after, sizeof after),
               "secondary close retry preserves all metadata after a failed classification");
         block_write_calls = 0;
+        if (item) {
+            CHECK(nfsk_truncate_for_setattr(v, fixture->ino, 0, &request) == -ENOTSUP &&
+                  !nfsk_getattr(v, fixture->ino, &after) && after.size == before.size && !after.has_mode_ea,
+                  "combined mode and shrink cannot turn a SYSTEM file into an Interix FIFO");
+        }
         result = nfsk_set_metadata(v, fixture->ino, &request);
         if (!item) {
             CHECK(result == -ENOTSUP && block_write_calls == 0,
-                  "retry without a read fault still protects Interix hidden transitions");
+                  "retry without a read fault still protects Interix links from regular-file mode changes");
         } else {
             CHECK(result == 0 && nfsk_getattr(v, fixture->ino, &metadata_preserved[item]) == 0 &&
-                  metadata_preserved[item].flags == request.flags && metadata_preserved[item].type == NFSK_TYPE_FILE,
-                  "ordinary SYSTEM file hidden transition remains allowed after read recovery");
-            metadata_regular.flags ^= FILE_ATTR_HIDDEN;
+                  metadata_preserved[item].flags == before.flags && metadata_preserved[item].mode == 0755 &&
+                  metadata_preserved[item].type == NFSK_TYPE_FILE,
+                  "ordinary SYSTEM file can be made executable after read recovery");
         }
     }
     special_read_errno = EIO;
@@ -871,7 +892,7 @@ static void verify_interix_open_errors(ntfs_fskit_volume *v) {
                 char target[1024]; memset(target, '!', sizeof target);
                 char *owned = NULL;
                 int64_t region = -99, result = 0;
-                nfsk_metadata_t metadata = { .valid = NFSK_SET_FLAGS, .flags = before.flags ^ UF_HIDDEN };
+                nfsk_metadata_t metadata = { .valid = NFSK_SET_MODE, .mode = 0755 };
                 arm_classify_fault(fixture, errors[fault], 1);
                 switch (operation) {
                     case 0: result = nfsk_getattr(v, fixture->ino, &after); break;
@@ -901,9 +922,9 @@ static void verify_interix_open_errors(ntfs_fskit_volume *v) {
             CHECK(nfsk_getattr(v, fixture->ino, &after) == 0 && after.type == NFSK_TYPE_FILE && classify_hits == 1,
                   "UNKNOWN with missing DATA or no errno keeps the established opaque-file fallback");
             arm_classify_fault(fixture, error, 1);
-            nfsk_metadata_t metadata = { .valid = NFSK_SET_FLAGS, .flags = before.flags ^ UF_HIDDEN };
+            nfsk_metadata_t metadata = { .valid = NFSK_SET_MODE, .mode = 0755 };
             CHECK(nfsk_set_metadata(v, fixture->ino, &metadata) == -ENOTSUP && classify_hits == 1 && !block_write_calls,
-                  "opaque classification still cannot authorize a hidden transition");
+                  "opaque classification cannot authorize a regular-file mode change");
             arm_classify_fault(fixture, error, 1);
             char target[1024]; memset(target, '!', sizeof target);
             CHECK(nfsk_readlink(v, fixture->ino, target, sizeof target) == -EINVAL && classify_hits == 1 && target[0] == '!',
@@ -1673,6 +1694,33 @@ static void verify_statfs_counters(ntfs_fskit_volume *v, const nfsk_statfs_t *ex
     malloc_countdown = 0;
 }
 
+static uint64_t mode_fault_tests(ntfs_fskit_volume *v) {
+    int error;
+    nfsk_attr_t a;
+    uint64_t ino = nfsk_create(v, NFSK_ROOT_INO, "ModeFault", NFSK_TYPE_FILE, &error);
+    require_fixture(ino && nfsk_write(v, ino, 0, "keep", 4, &error) == 4, "mode failure fixture");
+    nfsk_metadata_t m = { .valid = NFSK_SET_MODE, .mode = 0751 };
+    fail_ea_add = 1;
+    CHECK(nfsk_truncate_for_setattr(v, ino, 1, &m) == -ENOSPC && !fail_ea_add &&
+          !nfsk_getattr(v, ino, &a) && !a.has_mode_ea && a.size == 4,
+          "failed first mode allocation leaves the file intact");
+    fail_data_resize = 1;
+    CHECK(nfsk_truncate_for_setattr(v, ino, 1, &m) == -ENOSPC && !fail_data_resize &&
+          !nfsk_getattr(v, ino, &a) && !a.has_mode_ea && a.size == 4,
+          "failed resize removes newly allocated mode and EA information");
+    require_fixture(!nfsk_set_metadata(v, ino, &m), "retry can create native mode");
+    m.mode = 0644;
+    fail_ea_write = 1;
+    CHECK(nfsk_truncate_for_setattr(v, ino, 1, &m) == -EIO && !fail_ea_write &&
+          !nfsk_getattr(v, ino, &a) && a.mode == 0751 && a.size == 4,
+          "failed mode update preserves data before a requested shrink");
+    fail_data_resize = 1;
+    CHECK(nfsk_truncate_for_setattr(v, ino, 1, &m) == -ENOSPC && !fail_data_resize &&
+          !nfsk_getattr(v, ino, &a) && a.mode == 0751 && a.size == 4,
+          "failed shrink restores a pre-existing native mode");
+    return ino;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) { fprintf(stderr, "Usage: %s <disposable-NTFS-image>\n", argv[0]); return 2; }
     test_device device = { .fd = open(argv[1], O_RDWR) };
@@ -1748,7 +1796,7 @@ int main(int argc, char **argv) {
     uint64_t write_ino = nfsk_create(v, NFSK_ROOT_INO, "IssueWriteback.bin", NFSK_TYPE_FILE, &error);
     uint64_t meta_ino = nfsk_create(v, NFSK_ROOT_INO, "MetadataRecovery.bin", NFSK_TYPE_FILE, &error);
     nfsk_metadata_t metadata = { .valid = NFSK_SET_FLAGS | NFSK_SET_BTIME | NFSK_SET_MTIME | NFSK_SET_ATIME,
-        .flags = UF_HIDDEN, .btime_sec = 946684800, .btime_nsec = 123456700,
+        .flags = UF_IMMUTABLE, .btime_sec = 946684800, .btime_nsec = 123456700,
         .mtime_sec = 946684801, .mtime_nsec = 234567800, .atime_sec = 946684802, .atime_nsec = 345678900 };
     fail_inode_sync = 1;
     CHECK(meta_ino && nfsk_set_metadata(v, meta_ino, &metadata) == -EIO,
@@ -1759,7 +1807,7 @@ int main(int argc, char **argv) {
     fail_inode_sync = 0;
     CHECK(nfsk_sync(v) == -EIO && nfsk_sync(v) == 0,
           "metadata recovery reports the saved error once before clean sync");
-    CHECK(nfsk_getattr(v, meta_ino, &recovered_metadata) == 0 && recovered_metadata.flags == UF_HIDDEN &&
+    CHECK(nfsk_getattr(v, meta_ino, &recovered_metadata) == 0 && recovered_metadata.flags == UF_IMMUTABLE &&
           recovered_metadata.btime_sec == metadata.btime_sec && recovered_metadata.btime_nsec == metadata.btime_nsec &&
           recovered_metadata.mtime_sec == metadata.mtime_sec && recovered_metadata.mtime_nsec == metadata.mtime_nsec &&
           recovered_metadata.atime_sec == metadata.atime_sec && recovered_metadata.atime_nsec == metadata.atime_nsec,
@@ -1917,10 +1965,14 @@ int main(int argc, char **argv) {
     verify_metadata_classification(v);
     verify_interix_open_errors(v);
     verify_reparse_query_errors(v, argv[1]);
+    uint64_t mode_ino = mode_fault_tests(v);
     require_fixture(nfsk_sync(v) == 0 && nfsk_umount(v) == 0, "close special read-error volume");
     verify_special_read_reopen(argv[1]);
     v = nfsk_mount(&device, false, &error);
     require_fixture(v != NULL, "remount after special read-only observer");
+    CHECK(!nfsk_getattr(v, mode_ino, &attributes) && attributes.mode == 0751 && attributes.size == 4 &&
+          nfsk_read(v, mode_ino, 0, data, 4, &error) == 4 && !memcmp(data, "keep", 4),
+          "mode and payload survive combined-operation faults and remount");
     uint64_t hibernation = nfsk_create(v, NFSK_ROOT_INO, "hiberfil.sys", NFSK_TYPE_FILE, &error);
     memset(data, 0, 4096); memcpy(data, "hibr", 4);
     CHECK(hibernation && nfsk_write(v, hibernation, 0, data, 4096, &error) == 4096,

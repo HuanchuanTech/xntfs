@@ -20,6 +20,20 @@ final class AppModel {
     private(set) var mountingImage = false
     var lastError: String?
 
+    var hasMountedXntfsVolume: Bool {
+        !mountedImages.isEmpty || devices.contains(where: \.mountedByXntfs)
+    }
+
+    var isIdleForReview: Bool {
+        guard lastError == nil, !mountingImage, unmountingImages.isEmpty else { return false }
+        return devices.allSatisfy {
+            switch $0.state {
+            case .mounted, .unmounted: return true
+            case .mounting, .unmounting, .failed: return false
+            }
+        }
+    }
+
     private let monitor: DiskArbitrationMonitor?
     private let mounter: (any DeviceMounting)?
     private var unmountAttempts: [String: (device: NTFSDevice, token: UUID)] = [:]

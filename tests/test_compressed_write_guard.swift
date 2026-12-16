@@ -25,7 +25,7 @@ struct CompressedWriteGuardTests {
         let root = ntfs3gItem(ino: NFSK_ROOT_INO, parentIno: NFSK_PARENT_OF_ROOT, name: FSFileName(string: "/"))
         let ops = volume as any FSVolume.Operations
         let get = FSItem.GetAttributesRequest()
-        get.wantedAttributes = [.size, .allocSize, .modifyTime, .changeTime]
+        get.wantedAttributes = [.size, .allocSize, .modifyTime, .changeTime, .mode, .flags]
         let payload = Data(repeating: 82, count: 700)
         let key = FSFileName(string: "com.apple.testCompressed")
         for name in ["Empty", "Small", "High"] {
@@ -40,6 +40,11 @@ struct CompressedWriteGuardTests {
             resize.size = before.size + 700
             try await expect(ENOTSUP) { _ = try await volume.setAttributes(resize, on: item) }
             precondition(!resize.wasAttributeConsumed(.size))
+            let execute = FSItem.SetAttributesRequest()
+            execute.mode = 0o755
+            execute.flags = UInt32(UF_IMMUTABLE)
+            try await expect(EPERM) { _ = try await volume.setAttributes(execute, on: item) }
+            precondition(!execute.wasAttributeConsumed(.mode) && !execute.wasAttributeConsumed(.flags))
             for policy: FSVolume.SetXattrPolicy in [.alwaysSet, .mustCreate] {
                 try await expect(EPERM) { try await volume.setXattr(named: key, to: payload, on: item, policy: policy) }
             }
@@ -50,6 +55,7 @@ struct CompressedWriteGuardTests {
             try await volume.closeItem(item, modes: [])
             try await volume.synchronize(flags: .wait)
             let after = try await volume.attributes(get, of: item)
+            precondition(after.mode == 0o666 && after.flags == before.flags)
             precondition(after.size == before.size && after.allocSize == before.allocSize)
             precondition(after.modifyTime.tv_sec == before.modifyTime.tv_sec && after.modifyTime.tv_nsec == before.modifyTime.tv_nsec)
             precondition(after.changeTime.tv_sec == before.changeTime.tv_sec && after.changeTime.tv_nsec == before.changeTime.tv_nsec)

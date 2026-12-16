@@ -8,6 +8,18 @@ import Foundation
 import FSKit
 import DiskArbitration
 
+extension nfsk_probe_diagnostic_t {
+    func reportError(resourceError: Error?) -> NSError? {
+        var error = read_error != 0 ? resourceError as NSError? : nil
+        for code in [read_error, error_code] where code != 0 {
+            if error?.domain == NSPOSIXErrorDomain && error?.code == Int(code) { continue }
+            error = NSError(domain: NSPOSIXErrorDomain, code: Int(code),
+                            userInfo: error.map { [NSUnderlyingErrorKey: $0] })
+        }
+        return error
+    }
+}
+
 @available(macOS 15.4, *)
 final class ntfs3gFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations,
                               FSManageableResourceMaintenanceOperations {
@@ -44,6 +56,17 @@ final class ntfs3gFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations,
     private static let appGroupID = "529LJDH392.group.com.huanchuan.xntfs"
     private static let deviceReadOnlyKey = "deviceReadOnly"
     private static let imageReadOnlyKey = "imageReadOnly"
+
+    // Auto-mounts can happen while the app is closed. Publish just one bit
+    // per user, off the mount path, at most once per extension process.
+    static let recordFirstMount: Void = {
+        DispatchQueue.global(qos: .utility).async {
+            let key = "hasMountedXntfsVolume" // Shared with ReviewPrompt.
+            guard let defaults = UserDefaults(suiteName: appGroupID),
+                  !defaults.bool(forKey: key) else { return }
+            defaults.set(true, forKey: key)
+        }
+    }()
 
     private struct ReadOnlyDecision {
         let readOnly: Bool
@@ -159,10 +182,11 @@ final class ntfs3gFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations,
     }
 
     private func probeResourceOnQueue(resource: FSResource, replyHandler: @escaping (FSProbeResult?, (any Error)?) -> Void) {
-        let fields = Self.diagnosticFields(resource)
+        var fields = Self.diagnosticFields(resource)
         debugLog("probeResource resource=\(resourceTypeDescription(resource))")
         var e: Int32 = 0
         guard let made = Self.makeBackend(resource, allowWrite: false, out: &e) else {   // probe never writes
+            fields[.reason] = "backendOpen"
             DiagnosticRecorder.shared.record(.probe, .failed, fields: fields, error: posixError(e))
             debugLog("probeResource makeBackend failed errno=\(e)")
             replyHandler(.notRecognized, nil)
@@ -171,13 +195,25 @@ final class ntfs3gFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations,
         var name: UnsafeMutablePointer<CChar>?
         defer { free(name) }
         var serial: UInt64 = 0
-        let recognized = nfsk_probe_name_alloc(made.backend, &name, &serial)
+        var diagnostic = nfsk_probe_diagnostic_t()
+        var recognized: Int32 = 0
+        let resourceError = nfsk_backend_capture_read_error(made.backend) {
+            recognized = nfsk_probe_with_diagnostics(made.backend, &name, &serial, &diagnostic)
+        }
         let totalBytes = nfsk_block_total_bytes(made.backend)
         made.cleanup()
         nfsk_backend_free(made.backend)
         guard recognized == 1, let name else {
-            DiagnosticRecorder.shared.record(.probe, .observed, fields: fields.merging([.reason: "notRecognized"]) { _, new in new })
-            debugLog("probeResource not recognized rc=\(recognized)")
+            let reason = diagnostic.reason.map { String(cString: $0) } ?? "notRecognized"
+            fields[.reason] = reason
+            if let function = diagnostic.function {
+                fields[.source] = "\(String(cString: function)).\(diagnostic.line)"
+            }
+            let error = diagnostic.reportError(resourceError: resourceError)
+            DiagnosticRecorder.shared.record(.probe, reason == "missingNTFSSignature" ? .observed : .failed,
+                                             fields: fields, error: error)
+            let codes = DiagnosticError.chain(error).map { "\($0.domain)=\($0.code)" }.joined(separator: ",")
+            debugLog("probeResource not recognized reason=\(reason) source=\(fields[.source] ?? "-") errno=\(diagnostic.error_code) errors=\(codes)")
             replyHandler(.notRecognized, nil)
             return
         }

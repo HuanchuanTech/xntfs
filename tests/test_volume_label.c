@@ -14,6 +14,7 @@
 
 typedef struct { int fd; int64_t size; } test_device;
 static int checks, failures, reads, writes, fail_reads, fail_serial;
+static int64_t changed_read_byte = -1;
 static int malloc_countdown, malloc_hits, conversion_error, conversion_hits, partial_frees;
 static int lookup_error, lookup_hits, context_error, context_hits, live_contexts;
 static void *partial;
@@ -23,7 +24,10 @@ static void *partial;
 int64_t nfsk_block_pread(void *p, void *buf, int64_t off, int64_t count) {
     reads++;
     if (fail_reads || (fail_serial && off == 0x48 && count == 8)) { errno = ENXIO; return -1; }
-    return pread(((test_device *)p)->fd, buf, count, off);
+    ssize_t result = pread(((test_device *)p)->fd, buf, count, off);
+    if (changed_read_byte >= off && changed_read_byte - off < result)
+        ((unsigned char *)buf)[changed_read_byte - off] ^= 1;
+    return result;
 }
 int64_t nfsk_block_pwrite(void *p, const void *buf, int64_t off, int64_t count) {
     writes++;
@@ -211,8 +215,11 @@ static void label_faults(test_device *device, const char *path) {
         if (fault == 3) conversion_error = expected;
         char *owned = NULL;
         if (operation) {
-            CHECK(nfsk_probe_name_alloc(device, &owned, NULL) == 0 && !owned,
-                  "failed probe name production leaves no transferred result");
+            nfsk_probe_diagnostic_t diagnostic;
+            CHECK(nfsk_probe_with_diagnostics(device, &owned, NULL, &diagnostic) == 0 && !owned &&
+                  diagnostic.reason && !strcmp(diagnostic.reason, "volumeName") &&
+                  diagnostic.error_code == expected && !diagnostic.function && !diagnostic.read_error,
+                  "failed probe name production preserves its own errno and stage");
         } else {
             v = nfsk_mount(device, true, &error);
             CHECK(!v && error == expected, "mount preserves label correction error");
@@ -289,9 +296,27 @@ int main(int argc, char **argv) {
     CHECK(!nfsk_volume_name(NULL) && !nfsk_probe_name_alloc(&device, NULL, NULL) && !reads,
           "invalid cached/owned-name requests fail before backend access");
     char *name = NULL; fail_reads = 1; writes = 0;
-    CHECK(nfsk_probe_name_alloc(&device, &name, NULL) == 0 && !name && !writes,
-          "actual backend read failure keeps probe unrecognized with no owned output or writes");
+    nfsk_probe_diagnostic_t diagnostic;
+    CHECK(nfsk_probe_with_diagnostics(&device, &name, NULL, &diagnostic) == 0 && !name && !writes &&
+          diagnostic.reason && !strcmp(diagnostic.reason, "deviceRead") &&
+          diagnostic.read_error == ENXIO && diagnostic.error_code == ENXIO && diagnostic.line > 0,
+          "probe keeps the native and backend read errors without claiming the device");
     fail_reads = 0;
+    ntfs_volume *native = ntfs_mount(argv[1], NTFS_MNT_RDONLY | NTFS_MNT_FORENSIC);
+    require(native != NULL, "read mirror location from clean test image");
+    /* Present a different sequence number in the in-memory mirror read only. */
+    changed_read_byte = native->mftmirr_lcn * native->cluster_size + offsetof(MFT_RECORD, lsn);
+    require(ntfs_umount(native, FALSE) == 0, "release clean test image");
+    CHECK(nfsk_probe_with_diagnostics(&device, &name, NULL, &diagnostic) == 0 && !name && !writes &&
+          diagnostic.reason && !strcmp(diagnostic.reason, "mftMirrorMismatch") &&
+          diagnostic.error_code == EIO && !diagnostic.read_error &&
+          diagnostic.function && !strcmp(diagnostic.function, "ntfs_device_mount") && diagnostic.line > 0,
+          "an MFT mirror mismatch is distinguished from a device read failure");
+    changed_read_byte = -1;
+    CHECK(nfsk_probe_with_diagnostics(&device, &name, NULL, &diagnostic) == 1 && name && !writes &&
+          !diagnostic.reason && !diagnostic.function && !diagnostic.error_code && !diagnostic.read_error,
+          "a healthy probe clears every previous diagnostic");
+    nfsk_test_free(name);
     CHECK(!live_contexts && !partial, "label tests retain no search context or partial conversion");
     close(device.fd);
     printf("%d label checks, %d failures\n", checks, failures);

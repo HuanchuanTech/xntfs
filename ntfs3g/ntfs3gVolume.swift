@@ -250,7 +250,7 @@ final class ntfs3gVolume: FSVolume, FSVolume.Operations, FSVolume.PathConfOperat
         caps.supports64BitObjectIDs = true
         caps.supports2TBFiles = true
         caps.supportsSparseFiles = true
-        caps.supportsHiddenFiles = true
+        caps.supportsHiddenFiles = false  // NTFS HIDDEN stays private to Windows.
         caps.caseFormat = .insensitiveCasePreserving
         return caps
     }
@@ -373,6 +373,7 @@ final class ntfs3gVolume: FSVolume, FSVolume.Operations, FSVolume.PathConfOperat
 
     func mount(options: FSTaskOptions) async throws {
         try await mount()
+        _ = ntfs3gFileSystem.recordFirstMount
     }
 
     func mount() async throws {
@@ -415,20 +416,25 @@ final class ntfs3gVolume: FSVolume, FSVolume.Operations, FSVolume.PathConfOperat
     }
 
     // MARK: attributes
+    private func readAttributes(_ ino: UInt64, handle: OpaquePointer) throws -> nfsk_attr_t {
+        var attributes = nfsk_attr_t()
+        let rc = nfsk_getattr(handle, ino, &attributes)
+        if rc != 0 { throw posixError(-rc) }
+        return attributes
+    }
+
     func attributes(_ desiredAttributes: FSItem.GetAttributesRequest, of item: FSItem) async throws -> FSItem.Attributes {
         try await withIO { [self] in
             guard let it = item as? ntfs3gItem, let h = handle else { throw posixError(EINVAL) }
-            var a = nfsk_attr_t()
-            let rc = nfsk_getattr(h, it.ino, &a)
-            if rc != 0 { throw posixError(-rc) }
-            return makeAttributes(a, parentIno: it.parentIno)
+            return makeAttributes(try readAttributes(it.ino, handle: h), parentIno: it.parentIno)
         }
     }
 
     func setAttributes(_ newAttributes: FSItem.SetAttributesRequest, on item: FSItem) async throws -> FSItem.Attributes {
         try await withIO { [self] in
             guard let it = item as? ntfs3gItem, let h = handle else { throw posixError(EINVAL) }
-            return try applyAttributes(newAttributes, ino: it.ino, parent: it.parentIno, handle: h)
+            try applyAttributes(newAttributes, ino: it.ino, handle: h)
+            return makeAttributes(try readAttributes(it.ino, handle: h), parentIno: it.parentIno)
         }
     }
 
@@ -466,21 +472,31 @@ final class ntfs3gVolume: FSVolume, FSVolume.Operations, FSVolume.PathConfOperat
         return metadata
     }
 
-    // Called on ioQueue, including while initializing a new item.
+    // Only setAttributes needs a final read. A newly locked item cannot be
+    // removed by the create error path if a redundant readback fails.
     private func applyAttributes(_ request: FSItem.SetAttributesRequest, ino: UInt64,
-                                 parent: UInt64, handle: OpaquePointer) throws -> FSItem.Attributes {
+                                 handle: OpaquePointer) throws {
         guard !readOnly else { throw posixError(EROFS) }
         var metadata = try metadataRequest(request)
-        var attributes = nfsk_attr_t()
-        let initial = nfsk_getattr(handle, ino, &attributes)
-        if initial != 0 { throw posixError(-initial) }
+        let attributes = try readAttributes(ino, handle: handle)
         request.consumedAttributes = []
-        // Preserve the existing ignored-ownership policy: mode/uid/gid remain
-        // unconsumed. Rejecting them here also rejects otherwise valid copy metadata.
+        // Directory search bits never opt in. Once $LXMOD exists, preserve
+        // all nine permission bits even when the last execute bit is removed.
+        let regular = attributes.type == UInt32(NFSK_TYPE_FILE)
+        let consumesMode = request.isValid(.mode) && (regular || attributes.has_mode_ea)
+        if consumesMode, attributes.has_mode_ea || request.mode & 0o111 != 0,
+           attributes.mode != (request.mode & 0o777) {
+            metadata.valid |= UInt32(NFSK_SET_MODE)
+            metadata.mode = request.mode & 0o777
+        }
         if let size = try sizeRequest(request, type: attributes.type) {
-            if attributes.type == UInt32(NFSK_TYPE_FILE) {
-                let rc = nfsk_truncate(handle, ino, size)
+            if regular {
+                let rc = nfsk_truncate_for_setattr(handle, ino, size, &metadata)
                 if rc != 0 { throw posixError(-rc) }
+                if metadata.valid & UInt32(NFSK_SET_MODE) != 0 {
+                    metadata.valid &= ~UInt32(NFSK_SET_MODE)
+                    request.consumedAttributes.insert(.mode)
+                }
             } else if size != attributes.size { throw posixError(EINVAL) }
             request.consumedAttributes.insert(.size)
         }
@@ -491,9 +507,7 @@ final class ntfs3gVolume: FSVolume, FSVolume.Operations, FSVolume.PathConfOperat
                 request.consumedAttributes.insert(attribute)
             }
         }
-        let rc = nfsk_getattr(handle, ino, &attributes)
-        if rc != 0 { throw posixError(-rc) }
-        return makeAttributes(attributes, parentIno: parent)
+        if consumesMode { request.consumedAttributes.insert(.mode) }
     }
 
     // MARK: lookup / reclaim
@@ -575,7 +589,7 @@ final class ntfs3gVolume: FSVolume, FSVolume.Operations, FSVolume.PathConfOperat
             var err: Int32 = 0
             let ino = nameStr.withCString { nfsk_create(h, dir.ino, $0, kind, &err) }
             if ino == 0 { throw posixError(err) }
-            do { _ = try applyAttributes(newAttributes, ino: ino, parent: dir.ino, handle: h) }
+            do { try applyAttributes(newAttributes, ino: ino, handle: h) }
             catch {
                 let cleanup = nameStr.withCString { nfsk_remove(h, dir.ino, $0) }
                 if cleanup != 0 { NSLog("[xntfs] failed to remove incompletely initialized item: errno \(-cleanup)") }
@@ -602,7 +616,7 @@ final class ntfs3gVolume: FSVolume, FSVolume.Operations, FSVolume.PathConfOperat
                 target.withCString { nfsk_symlink(h, dir.ino, name, $0, &error) }
             }
             guard ino != 0 else { throw posixError(error) }
-            do { _ = try applyAttributes(newAttributes, ino: ino, parent: dir.ino, handle: h) }
+            do { try applyAttributes(newAttributes, ino: ino, handle: h) }
             catch {
                 let cleanup = nameStr.withCString { nfsk_remove(h, dir.ino, $0) }
                 if cleanup != 0 { NSLog("[xntfs] failed to remove incompletely initialized symlink: errno \(-cleanup)") }

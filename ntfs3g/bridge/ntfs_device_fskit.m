@@ -59,6 +59,7 @@ static void release_workspace(void *buffer, size_t size) {
     uint32_t               sectorSize;
     int                    geometryError;
     BOOL                   writable;
+    NSError *__strong *probeReadError;    /* borrowed during one synchronous probe */
     void                  *scratch;   /* serial backend workspace, never cached data */
     size_t                 scratchCapacity;
 }
@@ -113,6 +114,20 @@ void nfsk_backend_free(void *backend) {
     NFSKBackend *b = (NFSKBackend *)CFBridgingRelease(backend);
     if (b->mode == NFSKModeFile && b->fd >= 0) { close(b->fd); b->fd = -1; }
     b->block = nil;
+}
+
+NSError *nfsk_backend_capture_read_error(void *backend, void (^probe)(void)) {
+    NFSKBackend *b = BK(backend);
+    if (b->mode == NFSKModeFile) {
+        probe();
+        return nil;
+    }
+    NSError *error = nil;
+    NSError *__strong *previous = b->probeReadError;
+    b->probeReadError = &error;
+    @try { probe(); }
+    @finally { b->probeReadError = previous; }
+    return error;
 }
 
 /* ------------------------------------------------------------------ */
@@ -191,13 +206,18 @@ static inline int resource_error(NSError *error) {
 }
 
 static inline __attribute__((always_inline))
-int aligned_read(FSBlockDeviceResource *res, uint32_t sector, void *buf, int64_t offset, int64_t span) {
+int aligned_read(NFSKBackend *b, uint32_t sector, void *buf, int64_t offset, int64_t span) {
+    FSBlockDeviceResource *res = b->block;
     int64_t done = 0;
     while (done < span) {
         NSError *err = nil;
         size_t got = [res readInto:(char *)buf + done startingAt:offset + done
                            length:(size_t)(span - done) error:&err];
-        if (err != nil) return resource_error(err);
+        if (err != nil) {
+            if (b->probeReadError)
+                *b->probeReadError = [NSError errorWithDomain:err.domain code:err.code userInfo:nil];
+            return resource_error(err);
+        }
         if (got == 0 || got > (uint64_t)(span - done)) return -EIO;
         if (got < (uint64_t)(span - done) && got % sector) return -EIO;
         done += (int64_t)got;
@@ -230,7 +250,7 @@ int64_t block_pread(NFSKBackend *b, void *buf, int64_t offset, int64_t count) {
     if (rc) { errno = -rc; return -1; }
     if (!count) return 0;
     if (aligned_start == offset && span == count) {
-        rc = aligned_read(b->block, sector, buf, offset, count);
+        rc = aligned_read(b, sector, buf, offset, count);
         if (rc < 0) { errno = -rc; return -1; }
         return count;
     }
@@ -245,7 +265,7 @@ int64_t block_pread(NFSKBackend *b, void *buf, int64_t offset, int64_t count) {
         if (!edge) { errno = ENOMEM; return -1; }
         int64_t done = 0;
         if (offset != aligned_start) {
-            rc = aligned_read(b->block, sector, edge, aligned_start, sector);
+            rc = aligned_read(b, sector, edge, aligned_start, sector);
             if (!rc) {
                 done = MIN(count, sector - (offset - aligned_start));
                 memcpy(buf, (char *)edge + (offset - aligned_start), (size_t)done);
@@ -253,12 +273,12 @@ int64_t block_pread(NFSKBackend *b, void *buf, int64_t offset, int64_t count) {
         }
         int64_t middle = (count - done) / sector * sector;
         if (!rc && middle) {
-            rc = aligned_read(b->block, sector, (char *)buf + done, offset + done, middle);
+            rc = aligned_read(b, sector, (char *)buf + done, offset + done, middle);
             if (!rc) done += middle;
         }
         if (!rc && done < count) {
             int64_t tail = offset + done;
-            rc = aligned_read(b->block, sector, edge, tail, aligned_start + span - tail);
+            rc = aligned_read(b, sector, edge, tail, aligned_start + span - tail);
             if (!rc) memcpy((char *)buf + done, edge, (size_t)(count - done));
         }
         if (temporary) release_workspace(edge, sector);
@@ -268,7 +288,7 @@ int64_t block_pread(NFSKBackend *b, void *buf, int64_t offset, int64_t count) {
     BOOL temporary;
     void *tmp = borrow_scratch(b, (size_t)span, &temporary);
     if (!tmp) { errno = ENOMEM; return -1; }
-    rc = aligned_read(b->block, sector, tmp, aligned_start, span);
+    rc = aligned_read(b, sector, tmp, aligned_start, span);
     if (!rc) memcpy(buf, (char *)tmp + (offset - aligned_start), (size_t)count);
     if (temporary) release_workspace(tmp, (size_t)span);
     if (rc < 0) { errno = -rc; return -1; }
@@ -304,10 +324,10 @@ int64_t block_pwrite(NFSKBackend *b, const void *buf, int64_t offset, int64_t co
         if (!edges) { errno = ENOMEM; return -1; }
         void *last = (char *)edges + (head ? sector : 0);
         if (head && tail && span <= 2 * (int64_t)sector) {
-            rc = aligned_read(res, sector, edges, aligned_start, span);
+            rc = aligned_read(b, sector, edges, aligned_start, span);
         } else {
-            if (head) rc = aligned_read(res, sector, edges, aligned_start, sector);
-            if (!rc && tail) rc = aligned_read(res, sector, last, tail_start, aligned_end - tail_start);
+            if (head) rc = aligned_read(b, sector, edges, aligned_start, sector);
+            if (!rc && tail) rc = aligned_read(b, sector, last, tail_start, aligned_end - tail_start);
         }
         int64_t head_bytes = head ? sector - (offset - aligned_start) : 0;
         int64_t tail_bytes = tail ? end - tail_start : 0;
@@ -332,10 +352,10 @@ int64_t block_pwrite(NFSKBackend *b, const void *buf, int64_t offset, int64_t co
     BOOL tail = end < aligned_end;
     int64_t tail_start = end - end % sector;
     if (head && tail && span <= 2 * (int64_t)sector) {
-        rc = aligned_read(res, sector, tmp, aligned_start, span);
+        rc = aligned_read(b, sector, tmp, aligned_start, span);
     } else {
-        if (head) rc = aligned_read(res, sector, tmp, aligned_start, MIN(span, (int64_t)sector));
-        if (!rc && tail) rc = aligned_read(res, sector, (char *)tmp + (tail_start - aligned_start),
+        if (head) rc = aligned_read(b, sector, tmp, aligned_start, MIN(span, (int64_t)sector));
+        if (!rc && tail) rc = aligned_read(b, sector, (char *)tmp + (tail_start - aligned_start),
                                          tail_start, aligned_end - tail_start);
     }
     if (!rc) {
@@ -366,10 +386,7 @@ static inline BOOL direct_block_request(uint64_t total, uint32_t sector, int err
         (uint64_t)count <= total - offset && offset % sector == 0 && count % sector == 0;
 }
 
-int64_t nfsk_block_pread(void *backend, void *buf, int64_t offset, int64_t count) {
-    if (offset < 0 || count < 0) { errno = EINVAL; return -1; }
-    if (count == 0) return 0;
-    NFSKBackend *b = BK(backend);
+static inline int64_t backend_pread(NFSKBackend *b, void *buf, int64_t offset, int64_t count) {
     if (b->mode == NFSKModeFile) {
         int64_t total = (int64_t)b->totalBytes;
         if (offset >= total) return 0;
@@ -379,11 +396,34 @@ int64_t nfsk_block_pread(void *backend, void *buf, int64_t offset, int64_t count
         return n;
     }
     if (direct_block_request(b->totalBytes, b->sectorSize, b->geometryError, offset, count)) {
-        int rc = aligned_read(b->block, b->sectorSize, buf, offset, count);
+        int rc = aligned_read(b, b->sectorSize, buf, offset, count);
         if (rc < 0) { errno = -rc; return -1; }
         return count;
     }
     return block_pread(b, buf, offset, count);
+}
+
+int64_t nfsk_block_pread(void *backend, void *buf, int64_t offset, int64_t count) {
+    NFSKBackend *b = BK(backend);
+    if (offset < 0 || count < 0) {
+        if (b && b->probeReadError) *b->probeReadError = nil;
+        errno = EINVAL;
+        return -1;
+    }
+    if (count == 0) return 0;
+    NSError *__strong *capture = b->probeReadError;
+    if (!capture) return backend_pread(b, buf, offset, count);
+
+    /* Keep the NSError from the same failed read as the bridge's read_error.
+     * A later EOF or internally generated I/O failure has no FSKit NSError. */
+    NSError *current = nil;
+    b->probeReadError = &current;
+    int64_t result = backend_pread(b, buf, offset, count);
+    int saved = errno;
+    b->probeReadError = capture;
+    if (result <= 0) *capture = current;
+    errno = saved;
+    return result;
 }
 
 int64_t nfsk_block_pwrite(void *backend, const void *buf, int64_t offset, int64_t count) {

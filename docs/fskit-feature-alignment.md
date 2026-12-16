@@ -21,14 +21,36 @@ unrelated metadata, report writeback errors, and survive a close/remount test.
 | Item types | Use the same classification for enumeration and attributes, including Interix special files. | Do not expose unsupported special-file creation as ordinary-file creation. |
 | Symbolic links | Create WSL-format NTFS symlinks; preserve relative and absolute POSIX targets, and continue reading Interix symlinks. | Reject targets exceeding the readlink buffer before changing the namespace. Windows-native link path translation remains best effort. |
 | Timestamps | Apply creation, modification and access times, including creation-time requests. | NTFS has no native backup-time field. Do not substitute ctime or claim an unsupported time was applied. |
-| BSD flags | Map the NTFS hidden attribute to `UF_HIDDEN` for ordinary items. The volume root is always exposed as visible, preserving its on-disk NTFS flags. Clearing root flags is a no-op; other requested timestamps still apply. | Setting `UF_HIDDEN` on the root returns `ENOTSUP`. Unsupported immutable/append/system flags must not be silently accepted. Ownership and ACL mapping remain outside this work. |
-| Creation attributes | Apply supported requested attributes before returning the new item; clean up a newly created item if initialization fails. | Synthesized permission bits and ignored ownership remain the existing policy, not a Windows ACL implementation. |
+| BSD flags | Mirror NTFS `READONLY` and macOS `UF_IMMUTABLE` (`uchg`) on non-directory items. Leave NTFS `HIDDEN` on disk and expose Windows-hidden entries in directory listings. | Directory `READONLY` can control Windows folder presentation and is preserved. Requests to set `UF_HIDDEN`, lock a directory, or set append/system flags return `ENOTSUP`. |
+| File and directory permissions | Without a native `$LXMOD`, files show `0666` and directories show `0777`. An execute bit on a regular file creates the first mode record. Once present, it stores all nine rwx bits for either type. | Directory search bits never create a record. All hard links share the same mode. Ownership, privileged bits and Windows ACLs are outside this mapping. |
+| Creation attributes | Apply supported requested attributes before returning the new item. Clean up a newly created item if initialization fails. | Symlinks keep mode `0777`. |
 | Volume name | Use `ntfs_volume_rename`, update the FSKit-visible name only after success, and preserve the boot-sector identity. | Reject invalid/oversized names and read-only changes. |
 | Preallocation | Reserve storage for ordinary uncompressed files without changing logical EOF or existing data. Report actual allocation. | Reject unsupported contiguous-allocation guarantees and sparse/compressed/encrypted cases rather than pretending to honor them. |
 | NTFS-compressed DATA | Preserve reading; reject writable opens, nonzero writes and truncate requests with `ENOTSUP`, and set/create/replace/delete of compressed named streams with `EPERM`, before data mutation. New xattrs that would inherit compression are rejected before creation. | Writable-open rejection prevents cached rejected bytes; `EPERM` prevents Darwin's AppleDouble fallback. This is a release safety restriction for known ENOSPC/partial-I/O gaps, not a repair. Existing uncompressed streams remain writable even on a compression-marked file. The bridge's zero-byte write no-op, rename, whole-file deletion and independent metadata operations retain their contracts. A new file in a compression-marked directory may be created empty before its writable open is rejected. |
 | Sparse seek | On macOS 27, map `SeekRegionHandler` to NTFS runlists and handle EOF/holes/data. | Compressed storage holes are not logical file holes. Older systems retain their existing interfaces. |
 | Quick check | Keep `-q`; inspect core metadata, dirty state, hibernation and journal state through a strictly read-only backend. | This is mount preflight, not a full filesystem scan. |
 | Repair/full verification | Reject requests the module cannot perform, with a useful task log. | Do not clear dirty bits, reset journals or report a repair that never happened. |
+
+For a regular file without a mode record, a create or chmod request for
+`0755` stores `0755`. A later `chmod 0644` keeps the record and stores `0644`.
+This also applies to permissions supplied by copy tools. Without a record,
+a request for `0600` alone leaves a file at `0666`. Do not rely on a copy
+preserving restrictive non-executable modes on a new file. An unmarked
+directory stays at `0777` even when a copy supplies `0755`. Files subject
+to the compressed-write guard reject first-time mode creation with `EPERM`.
+
+The native NTFS EA list holds `$LXMOD` as a little-endian 32-bit file type
+and mode. Only a unique, well-formed record matching the actual file or
+directory type supplies permissions. The bridge never infers a type from
+the record. It leaves `$LXUID`, `$LXGID`, `$LXDEV` and unrelated entries
+alone. Linux 7.1 ntfs3 requires both owner entries as well as the mode to
+restore permissions, so a mode created alone may only be visible in xntfs.
+The EA list is independent of public xattrs stored as named data streams.
+
+Use `chflags uchg` and `chflags nouchg` to lock and unlock a file. The lock
+protects data and metadata independently of the displayed mode. Removing
+write bits alone leaves the NTFS read-only flag unchanged. macOS can still
+hide dotfiles independently of NTFS `HIDDEN`.
 
 `startCheck` is part of Disk Arbitration's mount path, not merely Disk Utility's
 First Aid action. Rejecting a quick check indiscriminately can prevent writable
@@ -49,7 +71,8 @@ mounted volume. The regression fixture explicitly sets the native NTFS root's
 `HIDDEN | SYSTEM` flags. Tests cover visible root attributes, clearing flags
 without setter writes or ctime changes, combined timestamp updates, rejected
 root hiding, unchanged on-disk flags, and visibility after a read-only remount.
-Ordinary file/directory hidden flags and Interix protection remain covered.
+Current tests also cover visible Windows-hidden files and directories,
+preservation of their native flags, and Interix special-file protection.
 
 On macOS 27.0 (26A428), all 81 C feature checks, 24 allocation fault-injection
 cases, and direct Swift FSKit tests passed. Five root checks failed before the
@@ -360,9 +383,10 @@ samples and the original-app ZIP backup are in
 - Creating a symlink in a small resident directory index needed the parent index
   flushed before syncing the child's filename attributes. A regression now
   covers this order.
-- Rejecting synthesized mode/owner requests as a whole broke `cp -p`. Those
-  fields remain unconsumed under the existing ignored-ownership policy, while
-  supported times/flags are applied. Finder and `cp -p` were retested afterward.
+- Rejecting synthesized mode/owner requests as a whole broke `cp -p`. The
+  original fix left those fields unconsumed and applied supported times and
+  flags. Finder and `cp -p` were retested at that time. The historical mounted
+  tests predate the current native `$LXMOD` behavior.
 
 ### Remaining boundaries
 
@@ -374,7 +398,7 @@ samples and the original-app ZIP backup are in
   filesystem before reaching the corresponding module operation. Native volume
   rename and `fsck_fskit` results above do not establish Disk Utility First Aid
   support.
-- Backup time, immutable/append flags, ACL/ownership mapping, contiguous
+- Backup time, system immutable and append flags, ACL/ownership mapping, contiguous
   preallocation and allocation on sparse/compressed/encrypted files are not
   implemented. Kernel-offloaded I/O and macOS 27 cache negotiation are unchanged.
 - An extension crash may leave `.xntfs-open-*` recovery links. They are hidden

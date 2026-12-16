@@ -11,6 +11,16 @@
         }
       }
     },
+    "Rate xntfs" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "为 xntfs 评分"
+          }
+        }
+      }
+    },
     "Report a Problem..." : {
       "localizations" : {
         "zh-Hans" : {

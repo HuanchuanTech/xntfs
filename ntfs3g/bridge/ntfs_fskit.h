@@ -66,8 +66,8 @@ typedef struct {
     uint64_t ino;
     uint64_t parent_ino;   /* parent dir in our numbering; 0 if unknown */
     uint32_t type;         /* NFSK_TYPE_* */
-    uint32_t mode;         /* synthesized POSIX permission bits */
-    uint32_t flags;        /* supported BSD flags, currently UF_HIDDEN */
+    uint32_t mode;         /* rwx from $LXMOD, or the per-type default */
+    uint32_t flags;        /* UF_IMMUTABLE mirrors NTFS READONLY on files */
     uint32_t nlink;
     uint64_t size;
     uint64_t alloc_size;
@@ -75,6 +75,7 @@ typedef struct {
     int64_t  atime_sec;  int64_t atime_nsec;
     int64_t  ctime_sec;  int64_t ctime_nsec;
     int64_t  btime_sec;  int64_t btime_nsec;
+    bool     has_mode_ea;  /* valid native mode, even if equal to the default */
 } nfsk_attr_t;
 
 /* Directory enumeration callback. Return 0 to continue, non-zero to stop.
@@ -94,6 +95,19 @@ int  nfsk_probe(void *resource, char *name_out, size_t name_cap, uint64_t *seria
  * the complete cached UTF-8/NFD name, including an empty name; caller frees it.
  * Failure (0) leaves *name_out NULL. name_out must be non-NULL. */
 int  nfsk_probe_name_alloc(void *resource, char **name_out, uint64_t *serial_out);
+/* Optional details for an unsuccessful probe. Strings are static code identifiers.
+ * error_code is the failing operation's errno; read_error is the backend read
+ * error seen during that operation (EIO for unexpected EOF). Zero means no
+ * such code was available. */
+typedef struct {
+    const char *reason;
+    const char *function;
+    int line;
+    int error_code;
+    int read_error;
+} nfsk_probe_diagnostic_t;
+int nfsk_probe_with_diagnostics(void *resource, char **name_out, uint64_t *serial_out,
+                                nfsk_probe_diagnostic_t *diagnostic);
 /* Complete cached UTF-8/NFD name, borrowed until rename or unmount. No backend
  * I/O or allocation. Serialize access with the volume; NULL for an invalid v. */
 const char *nfsk_volume_name(ntfs_fskit_volume *v);
@@ -152,6 +166,7 @@ enum {
     NFSK_SET_ATIME = 2,
     NFSK_SET_BTIME = 4,
     NFSK_SET_FLAGS = 8,
+    NFSK_SET_MODE = 16,
 };
 typedef struct {
     uint32_t valid;
@@ -159,8 +174,12 @@ typedef struct {
     int64_t mtime_sec, mtime_nsec;
     int64_t atime_sec, atime_nsec;
     int64_t btime_sec, btime_nsec;
+    uint32_t mode;         /* rwx only. First +x on a file creates $LXMOD. */
 } nfsk_metadata_t;
 int      nfsk_validate_metadata(const nfsk_metadata_t *metadata);
+/* Apply any requested mode before resizing. The caller applies remaining
+ * metadata afterwards so explicit timestamps win. */
+int      nfsk_truncate_for_setattr(ntfs_fskit_volume *v, uint64_t ino, uint64_t size, const nfsk_metadata_t *metadata);
 int      nfsk_set_metadata(ntfs_fskit_volume *v, uint64_t ino, const nfsk_metadata_t *metadata);
 uint64_t nfsk_symlink(ntfs_fskit_volume *v, uint64_t dir_ino, const char *name,
                       const char *target, int *out_errno);
@@ -218,6 +237,12 @@ int     nfsk_setxattr(ntfs_fskit_volume *v, uint64_t ino, const char *name,
 void *nfsk_backend_from_block(void *block_resource, int allow_write);  /* __bridge FSBlockDeviceResource* */
 void *nfsk_backend_from_file(const char *path, int writable, int *out_err);
 void  nfsk_backend_free(void *backend);
+#ifdef __OBJC__
+@class NSError;
+/* Runs a synchronous probe on this backend and returns the domain and code of
+ * its most recent FSKit read error, before conversion to errno. */
+NSError *nfsk_backend_capture_read_error(void *backend, void (^__attribute__((noescape)) probe)(void));
+#endif
 
 /* I/O over a backend (the `backend` arg is what nfsk_backend_* returns).
  * A read failure returns -1/errno; its output buffer may already be modified.

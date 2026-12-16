@@ -1,6 +1,6 @@
 # xntfs - Open-source NTFS read/write for macOS
 
-> Use Windows-formatted drives on your Mac with Apple FSKit and ntfs-3g, without macFUSE or a kernel extension.
+> Copy files to your Windows NTFS drive in Finder without opening xntfs. Enable the extension once in System Settings and macOS can mount supported drives when you plug them in.
 
 <a href="https://apps.apple.com/app/xntfs/id6782636021"><img src="https://tools.applemediaservices.com/api/badges/download-on-the-app-store/black/en-us?size=250x83" alt="Download xntfs on the App Store" height="44"></a>
 
@@ -8,33 +8,28 @@
 
 ## What is xntfs?
 
-xntfs is a simple macOS utility for people who use Windows-formatted NTFS drives with a Mac. It helps you read and write supported NTFS volumes, including external hard drives, SSDs, USB drives, Boot Camp volumes, and NTFS disk images.
+Your Mac can usually read a Windows NTFS drive but can't save files to it. With xntfs, you can drag a folder of photos onto a USB drive in Finder, or edit a document on an external SSD and save it straight back to the disk.
 
-When macOS presents an NTFS drive as read-only, xntfs provides a user-space file-system extension based on Apple's FSKit and the open-source ntfs-3g engine. Once the extension is enabled, supported NTFS devices can be mounted by macOS under `/Volumes` and used from Finder like other mounted volumes.
+FSKit is Apple's built-in way for macOS to use file system extensions. The system calls the xntfs extension directly when it needs to read or write the drive. You don't have to launch the main app at login or leave it running in the background.
 
 ## Why use xntfs?
 
-- **FSKit instead of macFUSE** - xntfs uses Apple's modern FSKit file-system extension model and does not install a kernel extension or depend on macFUSE.
-- **Read and write NTFS** - ntfs-3g provides the NTFS file-system engine used by the extension.
-- **Automatic mounting** - macOS and Disk Arbitration can detect and mount supported NTFS devices after the extension is enabled.
-- **A focused interface** - see drives, disk images, the actual driver in use, read-only state, mount location, and basic actions such as eject and Reveal in Finder.
-- **Clear diagnostics** - inspect extension installation, enablement, registration paths, duplicate registrations, and common setup problems.
-- **Works across Intel and Apple silicon** - the project builds for `x86_64` and `arm64`.
-- **Open source** - the source code, build scripts, tests, privacy policy, and compatibility notes are available in this repository.
+- **Small install.** The Mac App Store lists version 1.1.3 at 1.1 MB. The extension includes the ntfs-3g engine, with no separate macFUSE or kernel extension to install. [App Store listing](https://apps.apple.com/us/app/xntfs/id6782636021)
+- **Drive details when you need them.** Open xntfs to see which driver mounted a disk, check why it might be read-only, or troubleshoot extension setup.
+- **Intel and Apple silicon.** The project builds for both `x86_64` and `arm64`.
+- **Open source.** The code, build scripts, tests, privacy policy, and compatibility notes are available in this repository.
 
 ## Who is it for?
 
-xntfs is for Mac users who regularly exchange files with Windows computers, use NTFS-formatted USB drives or external disks, run Boot Camp, or need to inspect an NTFS disk image on macOS.
-
-If you are searching for an **NTFS driver for Mac**, **NTFS read/write support on macOS**, an **open-source NTFS utility**, **FSKit NTFS**, or **ntfs-3g on macOS**, this project is designed for that use case.
+xntfs is for people who share NTFS hard drives, SSDs, or USB sticks between Mac and Windows. It also supports Boot Camp volumes and NTFS disk images.
 
 ## Typical workflow
 
 1. Install xntfs and enable `ntfs3g` in macOS System Settings under File System Extensions.
-2. Connect an NTFS drive or select an NTFS disk image.
-3. Confirm the volume is mounted by `xntfs`, then open it in Finder and work with its files.
+2. Connect an NTFS drive. When macOS selects the xntfs extension, it mounts the drive even if the main app is closed.
+3. Open the drive in Finder, copy your files, and eject it as usual.
 
-The app reports the actual mounted file-system type. If macOS has already mounted the volume with its built-in NTFS driver, xntfs explains that enabling the extension does not change an existing mount and shows the next step for that macOS version.
+If the drive was already mounted read-only, enabling the extension won't switch that mount. Open xntfs to check the driver in use and see the steps for your macOS version. For disk images, see the table below.
 
 ## macOS support
 
@@ -48,7 +43,7 @@ The minimum deployment target is macOS 15.4. The exact workflow depends on the m
 
 ## Scope and limits
 
-- The FSKit extension must be signed, installed, and enabled by the user before macOS can use it.
+- The App Store build includes a signed file system extension. Enable it in System Settings before first use. Builds from source also require signing.
 - A physical medium or disk image attached read-only remains read-only; changing the file-system driver cannot make read-only media writable.
 - macOS 27 in-app image mounting currently targets raw, single-volume NTFS images. Partitioned or compressed images should be opened in Disk Utility first.
 - xntfs provides a read-only mount preflight. It is not a full filesystem repair or recovery tool.

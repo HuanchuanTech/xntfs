@@ -73,9 +73,21 @@ int main(int argc, char **argv) {
     CHECK(setattrlist("metadata", &request, &times, sizeof times, 0) == 0 && stat("metadata", &attributes) == 0 &&
           attributes.st_birthtimespec.tv_sec == times.birth.tv_sec && attributes.st_birthtimespec.tv_nsec == times.birth.tv_nsec &&
           attributes.st_mtimespec.tv_sec == times.modified.tv_sec, "native creation/modification timestamps round-trip through syscalls");
-    CHECK(chflags("metadata", UF_HIDDEN) == 0 && stat("metadata", &attributes) == 0 && (attributes.st_flags & UF_HIDDEN),
-          "UF_HIDDEN is visible through stat");
-    CHECK(chflags("metadata", 0) == 0 && stat("metadata", &attributes) == 0 && !(attributes.st_flags & UF_HIDDEN), "hidden flag can be cleared");
+    CHECK((attributes.st_mode & 0777) == 0666 && !(attributes.st_flags & (UF_HIDDEN | UF_IMMUTABLE)),
+          "ordinary file starts visible, unlocked and non-executable");
+    CHECK(chmod("metadata", 0700) == 0 && stat("metadata", &attributes) == 0 && (attributes.st_mode & 0777) == 0700,
+          "chmod preserves individual permissions in the native mode");
+    CHECK(chflags("metadata", UF_IMMUTABLE) == 0 && stat("metadata", &attributes) == 0 &&
+          (attributes.st_flags & UF_IMMUTABLE) && (attributes.st_mode & 0777) == 0700,
+          "locking through chflags preserves the executable mode");
+    int denied = open("metadata", O_WRONLY);
+    CHECK(denied == -1 && (errno == EPERM || errno == EACCES), "locked file rejects a new writable open");
+    if (denied >= 0) close(denied);
+    require(chflags("metadata", 0) == 0, "unlock metadata fixture");
+    CHECK(stat("metadata", &attributes) == 0 && !(attributes.st_flags & UF_IMMUTABLE) &&
+          (attributes.st_mode & 0777) == 0700 && chmod("metadata", 0644) == 0 &&
+          stat("metadata", &attributes) == 0 && (attributes.st_mode & 0777) == 0644,
+          "unlock preserves execution until chmod removes the last execute bit");
     CHECK(fsetxattr(fd, "user.alignment", "native", 6, 0, 0) == 0, "native xattrs still work");
     CHECK(symlink("metadata", "relative-link") == 0 && symlink("/some/target", "absolute-link") == 0, "symlink creation works through the kernel");
     char target[128] = {0};
